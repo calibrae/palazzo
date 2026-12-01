@@ -9,6 +9,9 @@ pub struct Qdrant {
     client: reqwest::Client,
     base_url: String,
     collection: String,
+    /// `PALAZZO_HNSW_EF`: HNSW search beam width sent as `params.hnsw_ef`.
+    /// None = Qdrant's default.
+    hnsw_ef: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,12 +186,25 @@ struct QueryResult<T> {
 }
 
 /// Nearest-neighbour request for the Query API (available since Qdrant 1.10).
-fn query_body(vector: Vec<f32>, limit: u32, filter: &FindFilter) -> Value {
+fn query_body(vector: Vec<f32>, limit: u32, filter: &FindFilter, hnsw_ef: Option<u32>) -> Value {
     let mut body = json!({ "query": vector, "limit": limit, "with_payload": true });
     if let Some(f) = filter.to_qdrant_filter() {
         body["filter"] = f;
     }
+    if let Some(ef) = hnsw_ef {
+        body["params"] = json!({ "hnsw_ef": ef.max(limit) });
+    }
     body
+}
+
+/// `PALAZZO_HNSW_EF` (positive integer; unset/invalid = Qdrant's default).
+/// Raise it when a big cluster of near-identical points (e.g. 255k short SMS)
+/// traps the graph search and unfiltered finds miss better matches.
+pub fn hnsw_ef_from_env() -> Option<u32> {
+    std::env::var("PALAZZO_HNSW_EF")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
 }
 
 /// `QDRANT_API_KEY` (trimmed; unset or empty = no key, today's behaviour).
@@ -228,6 +244,7 @@ impl Qdrant {
             client: builder.build().expect("reqwest client"),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             collection: collection.into(),
+            hnsw_ef: hnsw_ef_from_env(),
         }
     }
 
@@ -378,9 +395,24 @@ impl Qdrant {
         limit: u32,
         filter: &FindFilter,
     ) -> Result<Vec<Memory>> {
+        self.search_params(vector, limit, filter, None).await
+    }
+
+    /// `search` with explicit Qdrant search `params` (e.g. `{"hnsw_ef": 512}`
+    /// or `{"exact": true}`), overriding `PALAZZO_HNSW_EF`. Used by `probe-find`.
+    pub async fn search_params(
+        &self,
+        vector: Vec<f32>,
+        limit: u32,
+        filter: &FindFilter,
+        params: Option<Value>,
+    ) -> Result<Vec<Memory>> {
         let t0 = std::time::Instant::now();
         let url = self.url("/points/query");
-        let body = query_body(vector, limit, filter);
+        let mut body = query_body(vector, limit, filter, self.hnsw_ef);
+        if let Some(p) = params {
+            body["params"] = p;
+        }
         let resp: ResultWrapper<QueryResult<ScoredPoint>> = self
             .client
             .post(&url)
@@ -566,6 +598,46 @@ impl Qdrant {
         Ok((points, resp.result.next_page_offset))
     }
 
+    /// Filter-only scroll ordered by a datetime payload key (`timestamp` or
+    /// `event_time`), newest first when `desc`. No embedding. Points without the
+    /// key are skipped by Qdrant's order_by. Needs the key's datetime index.
+    pub async fn scroll_ordered(
+        &self,
+        filter: &FindFilter,
+        limit: usize,
+        key: &str,
+        desc: bool,
+    ) -> Result<Vec<ExportPoint>> {
+        let url = self.url("/points/scroll");
+        let mut body = json!({
+            "limit": limit,
+            "with_payload": true,
+            "with_vector": false,
+            "order_by": { "key": key, "direction": if desc { "desc" } else { "asc" } },
+        });
+        if let Some(f) = filter.to_qdrant_filter() {
+            body["filter"] = f;
+        }
+        let resp: ResultWrapper<ScrollResult> = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .context("qdrant ordered scroll status")?
+            .json()
+            .await
+            .context("qdrant ordered scroll decode")?;
+        Ok(resp
+            .result
+            .points
+            .into_iter()
+            .filter_map(to_export_point)
+            .collect())
+    }
+
     /// Ensure keyword indexes exist on wing, category, room, hall, plus a
     /// datetime index on `timestamp` for since/until range queries. Idempotent —
     /// Qdrant accepts re-creation as no-op.
@@ -677,7 +749,7 @@ impl Qdrant {
         filter: &FindFilter,
     ) -> Result<Vec<(u64, f32, Value)>> {
         let url = self.url("/points/query");
-        let body = query_body(vector, limit, filter);
+        let body = query_body(vector, limit, filter, self.hnsw_ef);
         let resp: ResultWrapper<QueryResult<Value>> = self
             .client
             .post(&url)
@@ -800,6 +872,7 @@ fn hydrate(id: u64, score: Option<f32>, pl: Payload) -> Memory {
         superseded_reason: pl.superseded_reason,
         external_id: pl.external_id,
         meta: pl.meta,
+        outside_filter: None,
     }
 }
 
@@ -831,6 +904,25 @@ fn to_export_point(p: ScrolledPoint) -> Option<ExportPoint> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn query_body_hnsw_ef_only_when_set() {
+        let f = FindFilter::default();
+        assert!(
+            crate::qdrant::query_body(vec![0.0], 5, &f, None)
+                .get("params")
+                .is_none()
+        );
+        assert_eq!(
+            crate::qdrant::query_body(vec![0.0], 5, &f, Some(512))["params"]["hnsw_ef"],
+            512
+        );
+        // never below the requested limit
+        assert_eq!(
+            crate::qdrant::query_body(vec![0.0], 200, &f, Some(64))["params"]["hnsw_ef"],
+            200
+        );
+    }
+
     use super::{FindFilter, Qdrant};
     use crate::testmock::MockQdrant;
     use serde_json::json;

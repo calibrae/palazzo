@@ -7,6 +7,15 @@ lives in the git log.
 
 ## Unreleased
 
+- Compact search output (`PALAZZO_COMPACT=1`, or `format=compact` per call on `palace_find` and `GET /find`). Each hit is `{id, score (2 dp), room, hall, date, text}` plus flags, and `text` is a ~400-character snippet centred on the query (`truncated: true`; `palace_recall` returns the whole memory). Under the same setting, write tools stop echoing the stored text back. Benchmarked on a copy of the homelab palace (20 queries): a 5-hit find drops from 8.7 KB to 2.4 KB (−73%) with the same hits, and the snippet keeps 92% of the query terms that appear in each memory. `palace_store` responses drop from 1.7 KB to 136 B. Off by default: NXP instances keep today's shapes.
+- `min_score` (and instance default `PALAZZO_FIND_MIN_SCORE`) drops hits below a raw cosine score, judged before any recency decay; compact output reports how many as `dropped`.
+
+- New `palace_browse` tool lists memories by filter only, newest first (or oldest), with 300-character previews. Agents can catch up on a room without inventing a query, and semantic ranking no longer buries the latest events.
+- `palace_find` gains opt-in `widen_on_miss`: when a wing/room/hall/category filter gives nothing better than 0.5 cosine, it also searches without those filters and appends hits marked `outside_filter: true`. The instance default comes from `PALAZZO_FIND_WIDEN` (off), the threshold from `PALAZZO_FIND_WIDEN_MIN_SCORE`.
+- `palace_taxonomy` gains `with_last_write`: each room's newest write date.
+
+- Opt-in `PALAZZO_HNSW_EF` raises Qdrant's search beam width. Unfiltered finds could miss the best match (0.743 cosine) behind a dense cluster of 255k short SMS: recall was 13/20 at the default and 20/20 at `2048` (~0.2 s). `recency_half_life_days` then re-ranked a pool made only of SMS down to ~0.0004 scores; it now draws from a 10× pool (max 200) instead of 4× (max 80). New `palazzo probe-find` measures search recall against exact search.
+
 ## v0.15.0 — 2026-11-23
 
 Highlights:

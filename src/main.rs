@@ -1,5 +1,6 @@
 mod auth;
 mod baselines;
+mod compact;
 mod docs;
 mod embed;
 mod embeddings;
@@ -178,6 +179,9 @@ Usage:
                                Reads stdin when --file is omitted. Chunks into MAX_STORE_BATCH groups.
                                Bypasses the MCP transcript — use this instead of palace_store_batch
                                when the agent context can't afford the round-trip cost of the texts.
+  palazzo probe-find <query> [--limit N] [--ef a,b,c] [--vector-file F] [--dump-vector]
+                               Search-recall diagnostic: unfiltered find with Qdrant defaults, each
+                               hnsw_ef and exact search. Prints ids/scores/rooms only (see PALAZZO_HNSW_EF).
   palazzo --help               Show this message
 
 Environment:
@@ -202,6 +206,7 @@ Environment:
   FASTEMBED_RECYCLE_IDLE_SECS (default 30 — only recycle after this many seconds with no embed activity)
   PALAZZO_USAGE_LOG (default /var/lib/palazzo/usage.jsonl — gain analytics JSONL)
   PALAZZO_GAIN_ENABLED (default 1; set 0/false/no/off to disable per-call recording)
+  PALAZZO_HNSW_EF (unset = Qdrant default; Qdrant search beam width, e.g. 2048 for big dense palaces)
   RUST_LOG      (default palazzo=info)
 ",
         VERSION
@@ -227,6 +232,7 @@ async fn main() -> Result<()> {
         Some("gain") => run_gain(&args[1..]),
         Some("ingest") => run_ingest(&args[1..]).await,
         Some("service-token") => crate::svctoken::run_cli(&args[1..]).await,
+        Some("probe-find") => run_probe_find(&args[1..]).await,
         Some("--help" | "-h") => {
             print_help();
             Ok(())
@@ -574,8 +580,16 @@ async fn find_handler(
     // REST default limit is 10 (the MCP tool defaults to 5); do_find clamps 1..=20.
     args.limit.get_or_insert(10);
     metrics::counter!("palazzo_http_find_total").increment(1);
-    match palace.do_find(args).await {
-        Ok(hits) => axum::Json(hits).into_response(),
+    let compact = match crate::compact::is_compact(args.format.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return (axum::http::StatusCode::BAD_REQUEST, format!("{e:#}\n")).into_response(),
+    };
+    let query = args.query.clone();
+    match palace.do_find_counted(args).await {
+        Ok((hits, dropped)) if compact => {
+            axum::Json(crate::compact::compact_find(&hits, &query, dropped)).into_response()
+        }
+        Ok((hits, _)) => axum::Json(hits).into_response(),
         Err(e) => (axum::http::StatusCode::BAD_REQUEST, format!("{e:#}\n")).into_response(),
     }
 }
@@ -1146,6 +1160,91 @@ async fn run_http(rest: &[String]) -> Result<()> {
             shutdown.cancel();
         })
         .await?;
+    Ok(())
+}
+
+/// `palazzo probe-find <query> [--limit N] [--ef 128,512,2048] [--vector-file F] [--dump-vector]`: diagnoses
+/// approximate-search recall. Runs palace_find's unfiltered search (current
+/// truth, prefix-free embedding) with Qdrant's default params, each `--ef`,
+/// and `exact=true` as ground truth. Prints only ids, scores and rooms (no
+/// payload text, no env), plus each run's overlap with the exact top-N.
+async fn run_probe_find(args: &[String]) -> Result<()> {
+    let mut query = None;
+    let mut limit: u32 = 20;
+    let mut efs: Vec<u32> = vec![128, 512, 2048];
+    let mut vector_file: Option<String> = None;
+    let mut dump = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--limit" => limit = it.next().context("--limit N")?.parse()?,
+            "--ef" => {
+                efs = it
+                    .next()
+                    .context("--ef a,b,c")?
+                    .split(',')
+                    .map(|v| v.trim().parse())
+                    .collect::<Result<_, _>>()?
+            }
+            "--vector-file" => vector_file = Some(it.next().context("--vector-file PATH")?.clone()),
+            "--dump-vector" => dump = true,
+            q if query.is_none() => query = Some(q.to_string()),
+            other => anyhow::bail!("unexpected argument {other:?}"),
+        }
+    }
+    let query = query.context("usage: palazzo probe-find <query> [--limit N] [--ef a,b,c]")?;
+    let cfg = Config::from_env();
+    let qdrant = Qdrant::new(&cfg.qdrant_url, &cfg.collection);
+    let vec: Vec<f32> = match &vector_file {
+        // A query vector computed elsewhere (e.g. another embedder backend).
+        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+        None => make_embedder(&cfg)?.embed(&query).await?,
+    };
+    if dump {
+        println!("{}", serde_json::to_string(&vec)?);
+        return Ok(());
+    }
+    let filter = crate::qdrant::FindFilter {
+        exclude_superseded_before: Some(crate::util::now_rfc3339()),
+        ..Default::default()
+    };
+    let mut runs: Vec<(String, Option<serde_json::Value>)> = vec![("default".into(), None)];
+    for ef in efs {
+        runs.push((
+            format!("hnsw_ef={ef}"),
+            Some(serde_json::json!({ "hnsw_ef": ef })),
+        ));
+    }
+    runs.push(("exact".into(), Some(serde_json::json!({ "exact": true }))));
+    let mut results = Vec::new();
+    for (name, params) in runs {
+        let t0 = std::time::Instant::now();
+        let hits = qdrant
+            .search_params(vec.clone(), limit, &filter, params)
+            .await?;
+        results.push((name, t0.elapsed().as_millis(), hits));
+    }
+    let exact: std::collections::HashSet<u64> = results
+        .last()
+        .map(|r| r.2.iter().map(|m| m.id).collect())
+        .unwrap_or_default();
+    println!("collection={} limit={limit}", cfg.collection);
+    for (name, ms, hits) in &results {
+        let overlap = hits.iter().filter(|m| exact.contains(&m.id)).count();
+        println!(
+            "\n== {name}: {ms} ms, recall vs exact {overlap}/{}",
+            exact.len()
+        );
+        for m in hits {
+            println!(
+                "{:>15} {:.4} {}/{}",
+                m.id,
+                m.score.unwrap_or(0.0),
+                m.wing,
+                m.room
+            );
+        }
+    }
     Ok(())
 }
 

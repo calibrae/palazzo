@@ -100,6 +100,10 @@ pub struct Memory {
     /// never embedded. Absent on ordinary memories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<std::collections::BTreeMap<String, String>>,
+    /// Set on `palace_find` hits from the widen-on-miss fallback: the memory
+    /// matched only once the wing/room/hall/category filters were dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_filter: Option<bool>,
 }
 
 /// A point as returned by the `GET /export` HTTP endpoint — includes the vector.

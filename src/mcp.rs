@@ -197,6 +197,124 @@ pub struct FindArgs {
     /// archaeology / auditing.
     #[serde(default)]
     pub include_superseded: Option<bool>,
+    /// Widen on miss: when a wing/room/hall/category filter is set and the best
+    /// hit scores below 0.5 cosine (or there are none), also search without
+    /// those filters and append the extra hits marked `outside_filter: true`.
+    /// Catches memories filed under another room. Default: the server's
+    /// PALAZZO_FIND_WIDEN setting (off unless the operator enabled it).
+    #[serde(default)]
+    pub widen_on_miss: Option<bool>,
+    /// Drop hits whose raw cosine is below this (judged before any recency
+    /// decay). Compact output reports how many as `dropped`. Default: the
+    /// server's PALAZZO_FIND_MIN_SCORE (unset = keep everything).
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    /// "compact" — {hits:[{id, score, room, hall, date, text}], dropped?}
+    /// where text is a ~400-char snippet centred on the query (`truncated:
+    /// true`; palace_recall gets the whole memory) — or "full" (every payload
+    /// field, whole texts). Default: the server's PALAZZO_COMPACT setting.
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Under PALAZZO_COMPACT, write tools don't echo the stored text back (the
+/// caller just sent it): drops `text` from the result and from batch items.
+fn no_echo<T: Serialize>(r: T) -> serde_json::Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    if crate::compact::compact_default() {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("text");
+        }
+        if let Some(items) = v.get_mut("items").and_then(|i| i.as_array_mut()) {
+            for it in items {
+                if let Some(o) = it.as_object_mut() {
+                    o.remove("text");
+                }
+            }
+        }
+    }
+    v
+}
+
+/// `PALAZZO_FIND_MIN_SCORE`: instance default for `min_score` (unset = none).
+fn min_score_default() -> Option<f32> {
+    std::env::var("PALAZZO_FIND_MIN_SCORE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// `PALAZZO_FIND_WIDEN` (1/true/yes/on): instance default for `widen_on_miss`.
+fn widen_default() -> bool {
+    std::env::var("PALAZZO_FIND_WIDEN")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// `PALAZZO_FIND_WIDEN_MIN_SCORE` (default 0.5): below this best raw cosine,
+/// a filtered find counts as a miss and widens.
+fn widen_min_score() -> f32 {
+    std::env::var("PALAZZO_FIND_WIDEN_MIN_SCORE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.5)
+}
+
+/// `palace_browse` text preview length (characters) unless `full=true`.
+const BROWSE_PREVIEW_CHARS: usize = 300;
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct BrowseArgs {
+    /// Exact-match wing filter.
+    #[serde(default)]
+    pub wing: Option<String>,
+    /// Exact-match room filter.
+    #[serde(default)]
+    pub room: Option<String>,
+    /// Exact-match hall filter.
+    #[serde(default)]
+    pub hall: Option<String>,
+    /// Exact-match category filter.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Exact-match author filter (case-insensitive).
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Inclusive lower bound on `time_field` (RFC3339 second-precision UTC).
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Inclusive upper bound on `time_field` (RFC3339 second-precision UTC).
+    #[serde(default)]
+    pub until: Option<String>,
+    /// Order and range on "timestamp" (default, write time) or "event_time"
+    /// (points without event_time are skipped).
+    #[serde(default)]
+    pub time_field: Option<String>,
+    /// "newest" (default) or "oldest".
+    #[serde(default)]
+    pub order: Option<String>,
+    /// Max results. Default 20, max 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Include superseded memories. Default false.
+    #[serde(default)]
+    pub include_superseded: Option<bool>,
+    /// Return full texts. Default false: the first 300 characters plus
+    /// `truncated: true` (fetch the rest with palace_recall).
+    #[serde(default)]
+    pub full: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct TaxonomyArgs {
+    /// Also return `rooms_last_write`: room → newest `timestamp` among its
+    /// current memories. One extra Qdrant query per room. Default false.
+    #[serde(default)]
+    pub with_last_write: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -390,7 +508,10 @@ impl Palace {
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let res = self.do_store(args, author_from(&extensions)).await;
+        let res = self
+            .do_store(args, author_from(&extensions))
+            .await
+            .map(no_echo);
         self.finish_tool("palace_store", started, res)
     }
 
@@ -403,19 +524,32 @@ impl Palace {
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let res = self.do_store_batch(args, author_from(&extensions)).await;
+        let res = self
+            .do_store_batch(args, author_from(&extensions))
+            .await
+            .map(no_echo);
         self.finish_tool("palace_store_batch", started, res)
     }
 
     #[tool(
-        description = "Semantic search over the palace. Optional typed filters narrow the search before vector comparison: wing/category/room/hall/author for faceted filtering (author = the email stamped at write time — use it to pull everything one user stored), since/until (RFC3339) for time-range filtering, recency_half_life_days to bias scores toward recent memories. By default, points that have been superseded by a newer memory (via palace_supersede) are hidden; pass include_superseded=true to surface them for archaeology."
+        description = "Semantic search over the palace. Optional typed filters narrow the search before vector comparison: wing/category/room/hall/author for faceted filtering (author = the email stamped at write time — use it to pull everything one user stored), since/until (RFC3339) for time-range filtering, recency_half_life_days to bias scores toward recent memories. By default, points that have been superseded by a newer memory (via palace_supersede) are hidden; pass include_superseded=true to surface them for archaeology. If you filtered by room/wing and got nothing good, pass widen_on_miss=true: weak filtered results get extra unfiltered hits marked outside_filter=true. To list a room's latest memories without a query, use palace_browse."
     )]
     async fn palace_find(
         &self,
         Parameters(args): Parameters<FindArgs>,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let res = self.do_find(args).await;
+        let query = args.query.clone();
+        let res = async {
+            let compact = crate::compact::is_compact(args.format.as_deref())?;
+            let (hits, dropped) = self.do_find_counted(args).await?;
+            anyhow::Ok(if compact {
+                crate::compact::compact_find(&hits, &query, dropped)
+            } else {
+                serde_json::to_value(hits)?
+            })
+        }
+        .await;
         self.finish_tool("palace_find", started, res)
     }
 
@@ -441,12 +575,27 @@ impl Palace {
     }
 
     #[tool(
-        description = "Faceted taxonomy: value → count for wing, room, hall, category, and author. The author facet lists every contributor and how much each has stored. Same data as palace_status but flatter — good for dump-the-layout queries."
+        description = "Faceted taxonomy: value → count for wing, room, hall, category, and author. The author facet lists every contributor and how much each has stored. Pass with_last_write=true to also get each room's newest write date (pick the right room before searching). Same data as palace_status but flatter — good for dump-the-layout queries."
     )]
-    async fn palace_taxonomy(&self) -> Result<CallToolResult, McpError> {
+    async fn palace_taxonomy(
+        &self,
+        Parameters(args): Parameters<TaxonomyArgs>,
+    ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let res = self.do_taxonomy().await;
+        let res = self.do_taxonomy(args).await;
         self.finish_tool("palace_taxonomy", started, res)
+    }
+
+    #[tool(
+        description = "List memories by filter only — no query, no embedding — newest first (order=\"oldest\" to reverse). Use it to get the current state of a room/wing/hall (e.g. resuming a host or project after compaction), where semantic ranking would bury the latest events. Returns id, timestamp, wing/room/hall/category and the first 300 characters (full=true for whole texts; palace_recall fetches by id). Superseded memories hidden unless include_superseded=true."
+    )]
+    async fn palace_browse(
+        &self,
+        Parameters(args): Parameters<BrowseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let started = Instant::now();
+        let res = self.do_browse(args).await;
+        self.finish_tool("palace_browse", started, res)
     }
 
     #[tool(
@@ -458,7 +607,10 @@ impl Palace {
         extensions: rmcp::model::Extensions,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let res = self.do_supersede(args, author_from(&extensions)).await;
+        let res = self
+            .do_supersede(args, author_from(&extensions))
+            .await
+            .map(no_echo);
         self.finish_tool("palace_supersede", started, res)
     }
 
@@ -949,7 +1101,16 @@ impl Palace {
         BatchStoreResult { items, counts }
     }
 
+    #[cfg(test)]
     pub(crate) async fn do_find(&self, args: FindArgs) -> anyhow::Result<Vec<Memory>> {
+        Ok(self.do_find_counted(args).await?.0)
+    }
+
+    /// `do_find` plus the number of hits dropped by `min_score`.
+    pub(crate) async fn do_find_counted(
+        &self,
+        args: FindArgs,
+    ) -> anyhow::Result<(Vec<Memory>, usize)> {
         if args.query.len() > MAX_TEXT_BYTES {
             anyhow::bail!(
                 "query too large: {} bytes (max {})",
@@ -995,14 +1156,84 @@ impl Palace {
             exclude_superseded_before,
             time_field: time_field.to_string(),
         };
+        let widen = args.widen_on_miss.unwrap_or_else(widen_default)
+            && (filter.wing.is_some()
+                || filter.room.is_some()
+                || filter.hall.is_some()
+                || filter.category.is_some());
         let vec = self.embedder.embed(&args.query).await?;
+        let min_score = args.min_score.or_else(min_score_default);
+        let (mut hits, top_raw, mut dropped) = self
+            .ranked_search(
+                vec.clone(),
+                limit,
+                &filter,
+                args.recency_half_life_days,
+                time_field,
+                min_score,
+            )
+            .await?;
+        if widen && (hits.is_empty() || top_raw < widen_min_score()) {
+            // The facet filter may be hiding the memory (wrong room guess):
+            // rerun without wing/room/hall/category, keep author/time/supersede.
+            let wide = FindFilter {
+                wing: None,
+                room: None,
+                hall: None,
+                category: None,
+                ..filter.clone()
+            };
+            let (extra, _, extra_dropped) = self
+                .ranked_search(
+                    vec,
+                    limit,
+                    &wide,
+                    args.recency_half_life_days,
+                    time_field,
+                    min_score,
+                )
+                .await?;
+            dropped += extra_dropped;
+            let seen: std::collections::HashSet<u64> = hits.iter().map(|m| m.id).collect();
+            hits.extend(
+                extra
+                    .into_iter()
+                    .filter(|m| !seen.contains(&m.id))
+                    .map(|mut m| {
+                        m.outside_filter = Some(true);
+                        m
+                    }),
+            );
+        }
+        Ok((hits, dropped))
+    }
 
-        let half_life = args.recency_half_life_days.filter(|h| *h > 0.0);
+    /// One search + optional recency re-rank, truncated to `limit`. Also returns
+    /// the best raw cosine (before decay) — the widen-on-miss signal.
+    async fn ranked_search(
+        &self,
+        vec: Vec<f32>,
+        limit: u32,
+        filter: &FindFilter,
+        recency_half_life_days: Option<f64>,
+        time_field: &str,
+        min_score: Option<f32>,
+    ) -> anyhow::Result<(Vec<Memory>, f32, usize)> {
+        let half_life = recency_half_life_days.filter(|h| *h > 0.0);
         let fetch_limit = match half_life {
-            Some(_) => (limit.saturating_mul(4)).min(80),
+            Some(_) => (limit.saturating_mul(10)).min(200),
             None => limit,
         };
-        let mut hits = self.qdrant.search(vec, fetch_limit, &filter).await?;
+        let mut hits = self.qdrant.search(vec, fetch_limit, filter).await?;
+        let top_raw = hits
+            .iter()
+            .filter_map(|m| m.score)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let before = hits.len();
+        if let Some(min) = min_score {
+            hits.retain(|m| m.score.unwrap_or(0.0) >= min);
+        }
+        let dropped = before - hits.len();
 
         if let Some(hl) = half_life {
             let now_secs = std::time::SystemTime::now()
@@ -1040,8 +1271,9 @@ impl Palace {
             });
         }
 
+        // Over-fetched recency pools aren't "dropped" beyond what min_score cut.
         hits.truncate(limit as usize);
-        Ok(hits)
+        Ok((hits, top_raw, dropped.min(limit as usize)))
     }
 
     async fn do_supersede(
@@ -1459,19 +1691,127 @@ impl Palace {
         }))
     }
 
-    async fn do_taxonomy(&self) -> anyhow::Result<serde_json::Value> {
+    async fn do_taxonomy(&self, args: TaxonomyArgs) -> anyhow::Result<serde_json::Value> {
         let wings = self.qdrant.facet("wing").await?;
         let rooms = self.qdrant.facet("room").await?;
         let halls = self.qdrant.facet("hall").await?;
         let categories = self.qdrant.facet("category").await?;
         let authors = self.qdrant.facet("author").await?;
-        Ok(json!({
+        let mut out = json!({
             "wings": facet_map(&wings),
             "rooms": facet_map(&rooms),
             "halls": facet_map(&halls),
             "categories": facet_map(&categories),
             "authors": facet_map(&authors),
-        }))
+        });
+        if args.with_last_write.unwrap_or(false) {
+            out["rooms_last_write"] = self.rooms_last_write(&rooms).await?;
+        }
+        Ok(out)
+    }
+
+    /// room → newest `timestamp` among current memories; 8 Qdrant scrolls in flight.
+    async fn rooms_last_write(&self, rooms: &[(String, u64)]) -> anyhow::Result<serde_json::Value> {
+        let now = now_rfc3339();
+        let mut out = serde_json::Map::new();
+        for chunk in rooms.chunks(8) {
+            let mut set = tokio::task::JoinSet::new();
+            for (room, _) in chunk {
+                let q = self.qdrant.clone();
+                let filter = FindFilter {
+                    room: Some(room.clone()),
+                    exclude_superseded_before: Some(now.clone()),
+                    ..Default::default()
+                };
+                let room = room.clone();
+                set.spawn(async move {
+                    let top = q.scroll_ordered(&filter, 1, "timestamp", true).await;
+                    (room, top)
+                });
+            }
+            while let Some(r) = set.join_next().await {
+                let (room, top) = r?;
+                if let Some(p) = top?.into_iter().next() {
+                    out.insert(room, p.timestamp.into());
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    pub(crate) async fn do_browse(
+        &self,
+        args: BrowseArgs,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        for (name, val) in [("since", &args.since), ("until", &args.until)] {
+            if let Some(s) = val
+                && crate::util::parse_rfc3339(s).is_none()
+            {
+                anyhow::bail!(
+                    "{name} must be RFC3339 second-precision UTC (e.g. 2026-04-20T00:00:00Z), got {s:?}"
+                );
+            }
+        }
+        let time_field = match args.time_field.as_deref() {
+            None | Some("timestamp") => "timestamp",
+            Some("event_time") => "event_time",
+            Some(other) => {
+                anyhow::bail!("time_field must be \"timestamp\" or \"event_time\", got {other:?}")
+            }
+        };
+        let desc = match args.order.as_deref() {
+            None | Some("newest") => true,
+            Some("oldest") => false,
+            Some(other) => anyhow::bail!("order must be \"newest\" or \"oldest\", got {other:?}"),
+        };
+        let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
+        let filter = FindFilter {
+            wing: args.wing.map(|w| w.trim().to_string()),
+            category: args.category.map(|c| c.trim().to_string()),
+            room: args.room.map(|r| r.trim().to_string()),
+            hall: args.hall.map(|h| h.trim().to_string()),
+            author: args.author.map(|a| a.trim().to_lowercase()),
+            since: args.since,
+            until: args.until,
+            exclude_superseded_before: if args.include_superseded.unwrap_or(false) {
+                None
+            } else {
+                Some(now_rfc3339())
+            },
+            time_field: time_field.to_string(),
+        };
+        let full = args.full.unwrap_or(false);
+        let points = self
+            .qdrant
+            .scroll_ordered(&filter, limit, time_field, desc)
+            .await?;
+        Ok(points
+            .into_iter()
+            .map(|p| {
+                let mut v = json!({
+                    "id": p.id,
+                    "timestamp": p.timestamp,
+                    "wing": p.wing,
+                    "room": p.room,
+                    "hall": p.hall,
+                    "category": p.category,
+                });
+                if let Some(e) = p.event_time {
+                    v["event_time"] = e.into();
+                }
+                if let Some(by) = p.superseded_by {
+                    v["superseded_by"] = by.into();
+                }
+                match p.text.char_indices().nth(BROWSE_PREVIEW_CHARS) {
+                    Some((cut, _)) if !full => {
+                        v["text"] = format!("{}…", &p.text[..cut]).into();
+                        v["truncated"] = true.into();
+                    }
+                    _ => v["text"] = p.text.into(),
+                }
+                v
+            })
+            .collect())
     }
 
     async fn do_check_duplicate(
@@ -1610,7 +1950,7 @@ impl ServerHandler for Palace {
              Every memory is filed under four free-text labels — category, wing, room, hall — \
              organise them however suits you. Conventionally wing is one of projects/infrastructure/personal/career/vibe \
              and hall is one of facts/events/decisions/discoveries/preferences, but any value is accepted. \
-             Tools: palace_store, palace_store_batch, palace_find, palace_recall, palace_status, palace_taxonomy, palace_check_duplicate, palace_supersede, palace_delete, palace_delete_by_filter, palace_gain. \
+             Tools: palace_store, palace_store_batch, palace_find, palace_browse, palace_recall, palace_status, palace_taxonomy, palace_check_duplicate, palace_supersede, palace_delete, palace_delete_by_filter, palace_gain. \
              Hard-delete via palace_delete is reserved for known IDs (PII scrubs / garbage / mistakes); for filter-based mass deletion use palace_delete_by_filter with dry_run:true first to learn the count. For fact corrections that should leave a visible audit trail, prefer palace_supersede. \
              For bulk migrations of pre-existing data (>~10K tokens of payload), prefer the sibling REST endpoint POST /ingest on the same host:port \
              (Content-Type: application/x-ndjson, body = JSONL of palace_store items). Invoke via Bash(curl --data-binary @file) — the bytes flow through curl's body and never enter the MCP transcript, \
@@ -1862,6 +2202,9 @@ mod tests {
             time_field: None,
             recency_half_life_days: None,
             include_superseded: None,
+            widen_on_miss: None,
+            min_score: None,
+            format: None,
         }
     }
 
@@ -2500,9 +2843,178 @@ mod tests {
                 .unwrap();
             assert_eq!(hits[0].id, 2, "recent point should outrank decayed one");
 
-            // With a half-life the fetch over-samples (limit*4, capped at 80).
+            // With a half-life the fetch over-samples (limit*10, capped at 200).
             let searches = mock.requests_for("POST /points/query");
-            assert_eq!(searches[0]["limit"], 20);
+            assert_eq!(searches[0]["limit"], 50);
+        }
+
+        #[tokio::test]
+        async fn find_widen_on_miss_appends_outside_filter_hits() {
+            let mock = MockQdrant::start().await;
+            mock.push(
+                "POST /points/query",
+                json!({"result": [{"id": 1, "score": 0.31, "payload": payload_json("weak")}]}),
+            );
+            mock.push(
+                "POST /points/query",
+                json!({"result": [
+                    {"id": 1, "score": 0.31, "payload": payload_json("weak")},
+                    {"id": 9, "score": 0.74, "payload": payload_json("elsewhere")},
+                ]}),
+            );
+            let p = test_palace(&mock.url, None);
+            let hits = p
+                .do_find(FindArgs {
+                    room: Some("firewall".into()),
+                    widen_on_miss: Some(true),
+                    ..find_args("gre rules")
+                })
+                .await
+                .unwrap();
+            assert_eq!(hits.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 9]);
+            assert_eq!(hits[0].outside_filter, None);
+            assert_eq!(hits[1].outside_filter, Some(true));
+            let searches = mock.requests_for("POST /points/query");
+            assert_eq!(searches.len(), 2);
+            let wide = searches[1]["filter"].to_string();
+            assert!(!wide.contains("firewall"), "{wide}");
+            // supersede filter kept on the widened search
+            assert!(wide.contains("valid_until"), "{wide}");
+        }
+
+        #[tokio::test]
+        async fn find_min_score_drops_and_counts() {
+            let mock = MockQdrant::start().await;
+            mock.push(
+                "POST /points/query",
+                json!({"result": [
+                    {"id": 1, "score": 0.8, "payload": payload_json("good")},
+                    {"id": 2, "score": 0.3, "payload": payload_json("junk")},
+                ]}),
+            );
+            let p = test_palace(&mock.url, None);
+            let (hits, dropped) = p
+                .do_find_counted(FindArgs {
+                    min_score: Some(0.45),
+                    ..find_args("q")
+                })
+                .await
+                .unwrap();
+            assert_eq!(hits.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1]);
+            assert_eq!(dropped, 1);
+        }
+
+        #[tokio::test]
+        async fn find_widen_skipped_on_good_hit_or_when_off() {
+            let mock = MockQdrant::start().await;
+            mock.push(
+                "POST /points/query",
+                json!({"result": [{"id": 1, "score": 0.8, "payload": payload_json("good")}]}),
+            );
+            mock.push(
+                "POST /points/query",
+                json!({"result": [{"id": 1, "score": 0.1, "payload": payload_json("bad")}]}),
+            );
+            let p = test_palace(&mock.url, None);
+            let good = p
+                .do_find(FindArgs {
+                    room: Some("r".into()),
+                    widen_on_miss: Some(true),
+                    ..find_args("q")
+                })
+                .await
+                .unwrap();
+            assert_eq!(good.len(), 1);
+            // Off (default): a bad filtered hit does not widen.
+            let off = p
+                .do_find(FindArgs {
+                    room: Some("r".into()),
+                    ..find_args("q")
+                })
+                .await
+                .unwrap();
+            assert_eq!(off.len(), 1);
+            assert_eq!(mock.requests_for("POST /points/query").len(), 2);
+        }
+
+        #[tokio::test]
+        async fn browse_scrolls_newest_first_and_truncates() {
+            let mock = MockQdrant::start().await;
+            let long = "é".repeat(400);
+            mock.push(
+                "POST /points/scroll",
+                json!({"result": {"points": [
+                    {"id": 5, "payload": payload_json(&long)},
+                    {"id": 4, "payload": payload_json("short")},
+                ], "next_page_offset": null}}),
+            );
+            let p = test_palace(&mock.url, None);
+            let rows = p
+                .do_browse(BrowseArgs {
+                    room: Some(" palazzo ".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["truncated"], true);
+            assert_eq!(rows[0]["text"].as_str().unwrap().chars().count(), 301);
+            assert!(rows[1].get("truncated").is_none());
+            let req = &mock.requests_for("POST /points/scroll")[0];
+            assert_eq!(
+                req["order_by"],
+                json!({"key": "timestamp", "direction": "desc"})
+            );
+            assert_eq!(req["limit"], 20);
+            assert_eq!(req["with_vector"], false);
+            let f = req["filter"].to_string();
+            assert!(
+                f.contains("\"palazzo\"") && f.contains("valid_until"),
+                "{f}"
+            );
+        }
+
+        #[tokio::test]
+        async fn browse_rejects_bad_order() {
+            let p = test_palace("http://127.0.0.1:9", None);
+            let err = p
+                .do_browse(BrowseArgs {
+                    order: Some("random".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("newest"), "{err:#}");
+        }
+
+        #[tokio::test]
+        async fn taxonomy_last_write_per_room() {
+            let mock = MockQdrant::start().await;
+            mock.push("POST /facet", json!({"result": {"hits": []}}));
+            mock.push(
+                "POST /facet",
+                json!({"result": {"hits": [{"value": "palazzo", "count": 3}]}}),
+            );
+            for _ in 0..3 {
+                mock.push("POST /facet", json!({"result": {"hits": []}}));
+            }
+            mock.push(
+                "POST /points/scroll",
+                json!({"result": {"points": [{"id": 5, "payload": payload_json("x")}]}}),
+            );
+            let p = test_palace(&mock.url, None);
+            let v = p
+                .do_taxonomy(TaxonomyArgs {
+                    with_last_write: Some(true),
+                })
+                .await
+                .unwrap();
+            assert_eq!(v["rooms"]["palazzo"], 3);
+            assert_eq!(v["rooms_last_write"]["palazzo"], "2026-04-20T00:00:00Z");
+            // without the flag: no extra queries
+            let v = p.do_taxonomy(TaxonomyArgs::default()).await.unwrap();
+            assert!(v.get("rooms_last_write").is_none());
+            assert_eq!(mock.requests_for("POST /points/scroll").len(), 1);
         }
 
         #[tokio::test]
@@ -2544,7 +3056,7 @@ mod tests {
             );
 
             let searches = mock.requests_for("POST /points/query");
-            assert_eq!(searches[0]["limit"], 20);
+            assert_eq!(searches[0]["limit"], 50);
         }
 
         #[tokio::test]

@@ -42,10 +42,11 @@ Neither upstream is vendored. Both are linked above; please follow and star thei
 | Tool | What it does |
 |---|---|
 | `palace_store` | File a verbatim memory into a wing/room/hall. Accepts an optional `event_time` (the original event time, e.g. an email's Date header) alongside the always-write-time `timestamp`. Returns a new point ID or the existing one on near-duplicate. |
-| `palace_find` | Semantic search. Optional typed filters: `wing`, `category`, `room`, `hall`, `since`, `until`, `time_field`, `recency_half_life_days`. |
+| `palace_find` | Semantic search. Optional typed filters: `wing`, `category`, `room`, `hall`, `since`, `until`, `time_field`, `recency_half_life_days`. `widen_on_miss` adds unfiltered hits (`outside_filter: true`) when a filtered search finds nothing good. |
+| `palace_browse` | List memories by filter only (no query, no embedding), newest first: a room's current state. 300-character previews unless `full`. |
 | `palace_recall` | Fetch by explicit IDs. Cheap — no embedding. |
 | `palace_status` | Total point count plus facet breakdown by wing, hall, category. |
-| `palace_taxonomy` | Flat facet dump of wing / room / hall / category counts. |
+| `palace_taxonomy` | Flat facet dump of wing / room / hall / category counts. `with_last_write` adds each room's newest write date. |
 | `palace_check_duplicate` | Probe whether candidate text already exists above the 0.95 cosine threshold. |
 | `palace_supersede` | Replace one or more existing memories with a corrected version. Marks the old points with `valid_until`, `superseded_by`, `superseded_reason`; default `palace_find` hides them. |
 | `palace_delete` | **DESTRUCTIVE — hard-delete by ID.** Requires explicit operator approval; both `confirm: true` and a `reason` are required and WAL-logged before the Qdrant call. Use for PII scrubs / garbage / mistakes only — prefer `palace_supersede` for fact corrections. Vectors are NOT recoverable. Cap: 100 IDs per call. |
@@ -116,6 +117,10 @@ All via environment variables:
 |---|---|---|
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant ≥ 1.10 |
 | `QDRANT_API_KEY` | _(unset)_ | Qdrant API key, sent as the `api-key` header on every Qdrant request. Unset means no key, for a Qdrant without auth. The header is marked sensitive and never logged. |
+| `PALAZZO_HNSW_EF` | _(unset)_ | HNSW search beam width sent to Qdrant as `params.hnsw_ef` (never below the request's limit). Unset means Qdrant's default. Raise it when a large cluster of near-identical points makes unfiltered finds miss better matches that a room/wing filter finds. Diagnose with `palazzo probe-find "<query>"` (recall of default and each `--ef` against exact search; ids/scores/rooms only). On a 264k-point palace with 255k short SMS: default 13/20, `512` 14/20, `2048` 20/20 at ~0.2 s. |
+| `PALAZZO_FIND_WIDEN` | _(off)_ | `1` makes `palace_find` widen on miss by default (callers can still pass `widen_on_miss`): a filtered find whose best hit is under `PALAZZO_FIND_WIDEN_MIN_SCORE` (default `0.5`) also searches without wing/room/hall/category and appends those hits marked `outside_filter: true`. |
+| `PALAZZO_COMPACT` | _(off)_ | `1` makes `palace_find` / `GET /find` return compact hits by default (`{hits:[{id, score, room, hall, date, text}], dropped?}`, with text as a ~400-char query-centred snippet), and stops write tools echoing the stored text. Callers override per call with `format=full` or `format=compact`. About −73% bytes per find. |
+| `PALAZZO_FIND_MIN_SCORE` | _(unset)_ | Default `min_score` for finds: hits under this raw cosine are dropped (counted in compact output as `dropped`). |
 | `PALAZZO_SERVICE_PUBKEYS` | _(build: `service-trust.pub`)_ | Trusted Ed25519 public keys (base64, comma-separated) for `/docs` service tokens. Overrides the baked-in list; empty = none (API off). |
 | `PALAZZO_SERVICE_REVOKED_FILE` | `/var/lib/palazzo/service-revoked.txt` | Revoked service-token jtis, written by `POST /admin/service-tokens/revoke`. |
 | `COLLECTION` | `claude-memory` | |
