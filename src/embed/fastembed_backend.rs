@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 ///   * process RSS exceeds `FASTEMBED_RECYCLE_RSS_MB` (default 1500, 0 disables)
 ///   * no embed has finished in the last `FASTEMBED_RECYCLE_IDLE_SECS` (default 30)
 ///
-/// The idle gate is the important part — Cali's hard requirement: never
+/// The idle gate is the important part — a hard requirement: never
 /// recycle while MCP traffic is in flight. The watcher polls every 10 s and
 /// only fires when both predicates are true, so a burst of requests delays
 /// the recycle until the next lull.

@@ -41,7 +41,7 @@ DEFAULT_QUERIES = [
     "DNS rebinding protection rmcp allowed hosts",
     "fucina bundle ID network privacy solved",
     "WireGuard GRE tunnel edge",
-    "Cali personality ship fast no fluff",
+    "owner personality ship fast no fluff",
     "Rust 2024 edition cargo clippy warnings",
     "Ollama nomic-embed-text 768 dimensions cosine",
     "recency half life temporal filtering",

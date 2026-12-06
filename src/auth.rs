@@ -9,6 +9,13 @@
 //!
 //! Tokens are HS256 JWTs we assemble by hand over vetted RustCrypto primitives
 //! (`hmac`/`sha2`) — no `ring`/`openssl`, no version tangle with reqwest.
+//!
+//! A third mode, `PALAZZO_AUTH=oidc` (see `src/oidc.rs`), is real
+//! authentication: it validates a JWT access token minted by an external OIDC
+//! provider (issuer/JWKS/signature/exp) instead of palazzo minting its own.
+//! `AuthMode::Oidc` shares [`AuthIdentity`] and the `preferred_username` span
+//! field with this module, but has its own middleware and config — palazzo's
+//! own OAuth AS (`src/oauth.rs`) is not mounted in that mode.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +42,10 @@ pub struct AuthIdentity(pub String);
 pub enum AuthMode {
     Off,
     Email,
+    /// Server-side OIDC JWT validation. Config and verification
+    /// live in `src/oidc.rs`; this variant only marks the mode so the route
+    /// table in `main.rs` picks the right middleware and route set.
+    Oidc,
 }
 
 #[derive(Clone)]
@@ -53,47 +64,48 @@ pub struct AuthConfig {
     issuer: Option<Arc<String>>,
 }
 
-fn now() -> u64 {
-    SystemTime::now()
+fn now -> u64 {
+    SystemTime::now
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs)
         .unwrap_or(0)
 }
 
 impl AuthConfig {
-    pub fn from_env() -> anyhow::Result<Self> {
-        let mode = match std::env::var("PALAZZO_AUTH").ok().as_deref() {
+    pub fn from_env -> anyhow::Result<Self> {
+        let mode = match std::env::var("PALAZZO_AUTH").ok.as_deref {
             Some("email") => AuthMode::Email,
+            Some("oidc") => AuthMode::Oidc,
             None | Some("off") | Some("") => AuthMode::Off,
             Some(other) => {
-                anyhow::bail!("PALAZZO_AUTH must be 'off' or 'email', got {other:?}")
+                anyhow::bail!("PALAZZO_AUTH must be 'off', 'email' or 'oidc', got {other:?}")
             }
         };
-        let signing_key = std::env::var("PALAZZO_AUTH_SIGNING_KEY").unwrap_or_default();
-        if mode == AuthMode::Email && signing_key.len() < 16 {
+        let signing_key = std::env::var("PALAZZO_AUTH_SIGNING_KEY").unwrap_or_default;
+        if mode == AuthMode::Email && signing_key.len < 16 {
             anyhow::bail!(
                 "PALAZZO_AUTH=email requires PALAZZO_AUTH_SIGNING_KEY (>= 16 bytes); generate one with `openssl rand -base64 48`"
             );
         }
         let allowed_domains: Vec<String> = std::env::var("PALAZZO_ALLOWED_EMAIL_DOMAINS")
-            .unwrap_or_default()
+            .unwrap_or_default
             .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+            .map(|s| s.trim.to_lowercase)
+            .filter(|s| !s.is_empty)
+            .collect;
         let env_secs = |k: &str, default: u64| {
             std::env::var(k)
-                .ok()
-                .and_then(|s| s.parse().ok())
+                .ok
+                .and_then(|s| s.parse.ok)
                 .unwrap_or(default)
         };
         let issuer = std::env::var("PALAZZO_AUTH_ISSUER")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| Arc::new(s.trim().trim_end_matches('/').to_string()));
+            .ok
+            .filter(|s| !s.trim.is_empty)
+            .map(|s| Arc::new(s.trim.trim_end_matches('/').to_string));
         Ok(Self {
             mode,
-            signing_key: Arc::new(signing_key.into_bytes()),
+            signing_key: Arc::new(signing_key.into_bytes),
             allowed_domains: Arc::new(allowed_domains),
             ttl_secs: env_secs("PALAZZO_TOKEN_TTL_SECS", 30 * 24 * 3600),
             access_ttl_secs: env_secs("PALAZZO_ACCESS_TTL_SECS", 3600),
@@ -103,11 +115,11 @@ impl AuthConfig {
     }
 
     #[cfg(test)]
-    fn test(key: &str, domains: &[&str]) -> Self {
+    pub(crate) fn test(key: &str, domains: &[&str]) -> Self {
         Self {
             mode: AuthMode::Email,
-            signing_key: Arc::new(key.as_bytes().to_vec()),
-            allowed_domains: Arc::new(domains.iter().map(|d| d.to_lowercase()).collect()),
+            signing_key: Arc::new(key.as_bytes.to_vec),
+            allowed_domains: Arc::new(domains.iter.map(|d| d.to_lowercase).collect),
             ttl_secs: 3600,
             access_ttl_secs: 3600,
             refresh_ttl_secs: 7200,
@@ -127,43 +139,39 @@ impl AuthConfig {
     /// the request's Host + X-Forwarded-Proto.
     pub(crate) fn issuer_base(&self, headers: &axum::http::HeaderMap) -> String {
         match &self.issuer {
-            Some(s) => s.as_str().to_string(),
+            Some(s) => s.as_str.to_string,
             None => base_url(headers),
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.mode == AuthMode::Email
-    }
-
     /// Basic shape check + domain allowlist. Empty allowlist accepts any domain.
     pub(crate) fn email_allowed(&self, email: &str) -> bool {
-        let parts: Vec<&str> = email.split('@').collect();
-        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        let parts: Vec<&str> = email.split('@').collect;
+        if parts.len != 2 || parts[0].is_empty || parts[1].is_empty {
             return false;
         }
-        if self.allowed_domains.is_empty() {
+        if self.allowed_domains.is_empty {
             return true;
         }
-        let domain = parts[1].to_lowercase();
+        let domain = parts[1].to_lowercase;
         self.allowed_domains.contains(&domain)
     }
 
     fn sign(&self, signing_input: &str) -> String {
         let mut mac =
             HmacSha256::new_from_slice(&self.signing_key).expect("HMAC accepts any key length");
-        mac.update(signing_input.as_bytes());
-        B64.encode(mac.finalize().into_bytes())
+        mac.update(signing_input.as_bytes);
+        B64.encode(mac.finalize.into_bytes)
     }
 
     /// Mint an HS256 token: `sub` = email, `typ` = access|refresh, `iat`/`exp`.
     fn mint_typed(&self, email: &str, typ: &str, ttl_secs: u64) -> String {
         let header = B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-        let iat = now();
+        let iat = now;
         let exp = iat + ttl_secs;
         let claims =
-            serde_json::json!({ "sub": email, "typ": typ, "iat": iat, "exp": exp }).to_string();
-        let payload = B64.encode(claims.as_bytes());
+            serde_json::json!({ "sub": email, "typ": typ, "iat": iat, "exp": exp }).to_string;
+        let payload = B64.encode(claims.as_bytes);
         let signing_input = format!("{header}.{payload}");
         let sig = self.sign(&signing_input);
         format!("{signing_input}.{sig}")
@@ -187,18 +195,18 @@ impl AuthConfig {
     /// Validate sig + `exp` + `typ`. Returns `sub` (email). A missing `typ` is
     /// treated as `access` (back-compat with pre-typ `/whoami` tokens).
     fn verify_typed(&self, token: &str, want_typ: &str) -> Option<String> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
+        let parts: Vec<&str> = token.split('.').collect;
+        if parts.len != 3 {
             return None;
         }
         let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let mut mac = HmacSha256::new_from_slice(&self.signing_key).ok()?;
-        mac.update(signing_input.as_bytes());
-        let sig = B64.decode(parts[2]).ok()?;
-        mac.verify_slice(&sig).ok()?; // constant-time
-        let claims: serde_json::Value = serde_json::from_slice(&B64.decode(parts[1]).ok()?).ok()?;
+        let mut mac = HmacSha256::new_from_slice(&self.signing_key).ok?;
+        mac.update(signing_input.as_bytes);
+        let sig = B64.decode(parts[2]).ok?;
+        mac.verify_slice(&sig).ok?; // constant-time
+        let claims: serde_json::Value = serde_json::from_slice(&B64.decode(parts[1]).ok?).ok?;
         let exp = claims.get("exp").and_then(serde_json::Value::as_u64)?;
-        if now() >= exp {
+        if now >= exp {
             return None;
         }
         let typ = claims
@@ -231,28 +239,37 @@ impl AuthConfig {
 /// surfaces to tool handlers), and 401s otherwise.
 pub async fn require_auth(State(cfg): State<AuthConfig>, mut req: Request, next: Next) -> Response {
     let verified: Option<String> = req
-        .headers()
+        .headers
         .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.to_str.ok)
         .and_then(|h| h.strip_prefix("Bearer "))
         .and_then(|t| cfg.verify(t));
     match verified {
         Some(email) => {
-            req.extensions_mut().insert(AuthIdentity(email));
+            // O10: surfaces as `preferred_username` on the request's tracing
+            // span (declared by src/trace.rs's traceparent_middleware, which
+            // wraps every route including this one) — so JSON log lines for
+            // an authenticated request carry the identity that made it.
+            tracing::Span::current.record("preferred_username", email.as_str);
+            req.extensions_mut.insert(AuthIdentity(email));
             next.run(req).await
         }
         None => {
             // RFC 9728: point clients at the protected-resource metadata so the
             // MCP client offers "Authenticate" and discovers the OAuth endpoints.
-            let base = cfg.issuer_base(req.headers());
+            let base = cfg.issuer_base(req.headers);
             let challenge =
                 format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
-            (
+            let mut headers = header::HeaderMap::new;
+            if let Ok(v) = header::HeaderValue::from_str(&challenge) {
+                headers.insert(header::WWW_AUTHENTICATE, v);
+            }
+            crate::problem::problem_with_headers(
                 StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, challenge)],
-                "unauthorized: authenticate via the MCP client, or paste a token from /whoami\n",
+                "unauthorized",
+                "unauthorized: authenticate via the MCP client, or paste a token from /whoami",
+                headers,
             )
-                .into_response()
         }
     }
 }
@@ -263,7 +280,7 @@ pub struct WhoamiForm {
 }
 
 /// `GET /whoami` — the token-mint form.
-pub async fn whoami_get() -> Html<&'static str> {
+pub async fn whoami_get -> Html<&'static str> {
     Html(WHOAMI_FORM)
 }
 
@@ -274,7 +291,7 @@ pub async fn whoami_post(
     headers: axum::http::HeaderMap,
     Form(form): Form<WhoamiForm>,
 ) -> Response {
-    let email = form.email.trim().to_lowercase();
+    let email = form.email.trim.to_lowercase;
     if !cfg.email_allowed(&email) {
         return (
             StatusCode::BAD_REQUEST,
@@ -285,29 +302,30 @@ pub async fn whoami_post(
                 html_escape(&email)
             )),
         )
-            .into_response();
+            .into_response;
     }
     let token = cfg.mint(&email);
     Html(token_page(
         &email,
         &token,
         &base_url(&headers),
-        cfg.ttl_secs(),
+        cfg.ttl_secs,
     ))
-    .into_response()
+    .into_response
 }
 
 /// Best-effort public base URL for the example commands, from the request: the
 /// `Host` header for authority, `X-Forwarded-Proto` for scheme (nginx sets it
 /// in front of palazzo; absent → plain http, as on the LAN staging box).
-fn base_url(headers: &axum::http::HeaderMap) -> String {
+/// `pub(crate)`: also used by `src/oidc.rs`'s 401 `WWW-Authenticate` header.
+pub(crate) fn base_url(headers: &axum::http::HeaderMap) -> String {
     let host = headers
         .get(axum::http::header::HOST)
-        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.to_str.ok)
         .unwrap_or("PALAZZO");
     let scheme = headers
         .get("x-forwarded-proto")
-        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.to_str.ok)
         .unwrap_or("http");
     format!("{scheme}://{host}")
 }
@@ -343,7 +361,7 @@ fn token_page(email: &str, token: &str, base: &str, ttl_secs: u64) -> String {
         if hours >= 1 {
             format!("~{hours} hours")
         } else {
-            "a limited time".to_string()
+            "a limited time".to_string
         }
     };
     let claude = format!(
@@ -382,18 +400,18 @@ h3{margin-top:1.6rem}
 <div class=row><button class=copy data-target=oc>Copy</button><pre id=oc>__OPENCODE__</pre></div>
 <script>
 document.querySelectorAll('button.copy').forEach(function(b){
-  b.addEventListener('click',function(){
+  b.addEventListener('click',function{
     var el=document.getElementById(b.dataset.target);
     var text=el.tagName==='TEXTAREA'?el.value:el.textContent;
-    function done(){var o=b.textContent;b.textContent='Copied!';setTimeout(function(){b.textContent=o;},1200);}
-    function fallback(){
+    function done{var o=b.textContent;b.textContent='Copied!';setTimeout(function{b.textContent=o;},1200);}
+    function fallback{
       var ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
-      document.body.appendChild(ta);ta.focus();ta.select();
+      document.body.appendChild(ta);ta.focus;ta.select;
       try{document.execCommand('copy');}catch(e){}
-      document.body.removeChild(ta);done();
+      document.body.removeChild(ta);done;
     }
     if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(done,fallback);}
-    else{fallback();}
+    else{fallback;}
   });
 });
 </script>
@@ -404,29 +422,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mint_then_verify_roundtrips() {
+    fn mint_then_verify_roundtrips {
         let c = AuthConfig::test("super-secret-key-of-some-length", &[]);
         let t = c.mint("ada@example.com");
-        assert_eq!(c.verify(&t).as_deref(), Some("ada@example.com"));
+        assert_eq!(c.verify(&t).as_deref, Some("ada@example.com"));
     }
 
     #[test]
-    fn tampered_token_rejected() {
+    fn tampered_token_rejected {
         let c = AuthConfig::test("super-secret-key-of-some-length", &[]);
         let t = c.mint("ada@example.com");
         // Flip a char inside the payload segment — changes the HMAC input, so
         // the signature no longer matches. (Tampering the signature's trailing
         // base64 char can hit unused bits and decode to the same bytes.)
-        let dot = t.find('.').unwrap();
-        let mut chars: Vec<char> = t.chars().collect();
+        let dot = t.find('.').unwrap;
+        let mut chars: Vec<char> = t.chars.collect;
         let idx = dot + 3;
         chars[idx] = if chars[idx] == 'A' { 'B' } else { 'A' };
-        let tampered: String = chars.into_iter().collect();
+        let tampered: String = chars.into_iter.collect;
         assert_eq!(c.verify(&tampered), None);
     }
 
     #[test]
-    fn wrong_key_rejected() {
+    fn wrong_key_rejected {
         let a = AuthConfig::test("key-aaaaaaaaaaaaaaaaaaaa", &[]);
         let b = AuthConfig::test("key-bbbbbbbbbbbbbbbbbbbb", &[]);
         let t = a.mint("ada@example.com");
@@ -434,15 +452,15 @@ mod tests {
     }
 
     #[test]
-    fn expired_token_rejected() {
+    fn expired_token_rejected {
         let mut c = AuthConfig::test("super-secret-key-of-some-length", &[]);
-        c.ttl_secs = 0; // exp == iat == now → now() >= exp
+        c.ttl_secs = 0; // exp == iat == now → now >= exp
         let t = c.mint("ada@example.com");
         assert_eq!(c.verify(&t), None);
     }
 
     #[test]
-    fn domain_allowlist() {
+    fn domain_allowlist {
         let c = AuthConfig::test("super-secret-key-of-some-length", &["example.com"]);
         assert!(c.email_allowed("dev@example.com"));
         assert!(c.email_allowed("dev@Example.COM")); // case-insensitive
@@ -452,9 +470,42 @@ mod tests {
     }
 
     #[test]
-    fn empty_allowlist_accepts_any_valid_shape() {
+    fn empty_allowlist_accepts_any_valid_shape {
         let c = AuthConfig::test("super-secret-key-of-some-length", &[]);
         assert!(c.email_allowed("anyone@anywhere.io"));
         assert!(!c.email_allowed("garbage"));
+    }
+
+    /// : the 401 `require_auth` issues is RFC 9457 problem+json, and
+    /// still carries `WWW-Authenticate` (RFC 9728 resource_metadata) so MCP
+    /// clients keep discovering the OAuth endpoints.
+    #[tokio::test]
+    async fn require_auth_401_is_problem_json_with_www_authenticate {
+        let cfg = AuthConfig::test("super-secret-key-of-some-length", &[]);
+        let app = axum::Router::new
+            .route("/x", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(cfg, require_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap;
+        let base = format!("http://{}", listener.local_addr.unwrap);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap });
+        let c = reqwest::Client::new;
+        let r = c.get(format!("{base}/x")).send.await.unwrap;
+        assert_eq!(r.status, 401);
+        let www = r
+            .headers
+            .get("www-authenticate")
+            .expect("WWW-Authenticate must survive the switch to problem+json")
+            .to_str
+            .unwrap
+            .to_string;
+        assert!(www.contains("oauth-protected-resource"), "{www}");
+        assert_eq!(
+            r.headers.get("content-type").unwrap,
+            "application/problem+json"
+        );
+        let v: serde_json::Value = r.json.await.unwrap;
+        assert_eq!(v["status"], 401);
+        assert_eq!(v["code"], "unauthorized");
+        assert!(v["detail"].is_string);
     }
 }

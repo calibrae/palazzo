@@ -58,6 +58,13 @@ pub struct Payload {
     /// never embedded. Absent on ordinary memories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<std::collections::BTreeMap<String, String>>,
+    /// RFC3339 UTC — when the point was created (Blueprint PL20). Absent on
+    /// points written before v0.16 until `palazzo backfill-timestamps` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// RFC3339 UTC — last change to the point's payload (supersede, /docs update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// A point as returned to MCP callers — the structured view of a palace memory.
@@ -100,6 +107,13 @@ pub struct Memory {
     /// never embedded. Absent on ordinary memories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<std::collections::BTreeMap<String, String>>,
+    /// RFC3339 UTC — when the point was created (Blueprint PL20). Absent on
+    /// points written before v0.16 until `palazzo backfill-timestamps` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// RFC3339 UTC — last change to the point's payload (supersede, /docs update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     /// Set on `palace_find` hits from the widen-on-miss fallback: the memory
     /// matched only once the wing/room/hall/category filters were dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,4 +158,11 @@ pub struct ExportPoint {
     /// never embedded. Absent on ordinary memories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<std::collections::BTreeMap<String, String>>,
+    /// RFC3339 UTC — when the point was created (Blueprint PL20). Absent on
+    /// points written before v0.16 until `palazzo backfill-timestamps` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// RFC3339 UTC — last change to the point's payload (supersede, /docs update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }

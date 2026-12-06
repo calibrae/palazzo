@@ -1,0 +1,15 @@
+{
+  "palace_browse": "86a1f21e266b8440d55da04bc9d1a9ba6a05dd89461304cdcb83be06912c3fce",
+  "palace_check_duplicate": "92732e6d52a1ce055edd5aa8ee2a3785492ee14fc938fb2f947fead725e0cb85",
+  "palace_delete": "b07e397ed69b7c03b7020f629c7c324d6e3d1ba8fe3f3fc0eb273f131ffbc559",
+  "palace_delete_by_filter": "f00a4d1924bc40158cf7ac379393e41503e19141d2704efaf6bc6f110d6ffd5c",
+  "palace_find": "1ffa8af4c7b64e5dbeb4040c4a5da29d6b7bd02d1318244793e9d21efee81508",
+  "palace_gain": "0361db53bd6546de1d40bc8eb95bc84b729d8c09b4b5481907dc49be5b9d8411",
+  "palace_recall": "317bf3bafc9cb5358fa32cc08b0d43cc1b2371da0ee31b1cde3aba7805664fb8",
+  "palace_retag": "0d5ebe268d6fced0f6bd54c813d1806db5bb41c157652a58c49c595932404639",
+  "palace_status": "de07985a80aabccd4e4cd999a079580244c4d18193fbf60b464841b0b6a88c75",
+  "palace_store": "96228260b56ac09a005c54d6496facf157e679bc501a931b51f2c8f9d66102b9",
+  "palace_store_batch": "1b1e2640cd723fb016af9b43d3a535249ebc645df0c3611acf05c664a05880ad",
+  "palace_supersede": "661e10a495f6721ef65d5445629fb3473818dd22e75bbf16eec06b82b042c133",
+  "palace_taxonomy": "484539467e940f988729a82132d72d7478998af030c614823cdf471f3c964722"
+}

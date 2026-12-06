@@ -293,21 +293,24 @@ pub async fn image_embeddings_handler(
     let req: ImageEmbeddingsRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return crate::embeddings::error_response(
+            return crate::problem::problem(
                 StatusCode::BAD_REQUEST,
-                &format!("invalid request body: {e}"),
+                "bad_request",
+                format!("invalid request body: {e}"),
             );
         }
     };
     match do_image_embeddings(&embedder, req).await {
         Ok(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
         Err(VisionError::BadRequest(m)) => {
-            crate::embeddings::error_response(StatusCode::BAD_REQUEST, &m)
+            crate::problem::problem(StatusCode::BAD_REQUEST, "bad_request", m)
         }
-        Err(VisionError::Embedder(m)) => {
-            tracing::error!("image embeddings: {m}");
-            crate::embeddings::error_response(StatusCode::INTERNAL_SERVER_ERROR, &m)
-        }
+        Err(VisionError::Embedder(m)) => crate::problem::internal_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "embedder_error",
+            "embedder error",
+            m,
+        ),
     }
 }
 

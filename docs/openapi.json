@@ -1,0 +1,5565 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "palazzo",
+    "version": "0.22.1",
+    "description": "Self-contained Rust MCP memory palace — Qdrant + local fastembed, typed wing/room/hall schema, temporal supersede, token-savings analytics. This document covers the REST siblings of the MCP tool surface: bulk ingest/export, semantic search, stats/health, OpenAI-compatible embeddings, optional image memories, the OAuth 2.1 authorization server used for the MCP \"Authenticate\" button flow, and the service-token-gated /docs API for non-MCP callers. The MCP endpoint itself (/mcp) is documented here only as a transport operation — see the MCP protocol spec and this server's `tools/list` for each palace_* tool's own schema. REST routes live under /v1 (Blueprint PL10); the old unprefixed paths are deprecated aliases kept for one version, answering with Deprecation: true and a Link: rel=\"successor-version\" header. /mcp, /health*, /metrics, /whoami and the OAuth routes are not versioned.",
+    "license": {
+      "name": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Same origin as this document."
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Liveness and basic status",
+        "description": "Always 200 once the process is serving. Reports a cached Qdrant liveness flag (polled every 30s) and the embedder backend compiled into this binary. Never requires auth.",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "metrics",
+        "summary": "Prometheus metrics",
+        "description": "Prometheus text exposition format. Never requires auth.",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "operationId": "openapiSpec",
+        "summary": "This OpenAPI document",
+        "description": "Serves this static OpenAPI 3.1 document. Gated the same as GET /find when PALAZZO_AUTH=email or oidc (bearer token required); open otherwise.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The OpenAPI document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "openapiSpecLegacy",
+        "summary": "This OpenAPI document (deprecated alias)",
+        "description": "Serves this static OpenAPI 3.1 document. Gated the same as GET /find when PALAZZO_AUTH=email or oidc (bearer token required); open otherwise. Deprecated alias of /v1/openapi.json, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/openapi.json>; rel=\"successor-version\".",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The OpenAPI document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/ingest": {
+      "post": {
+        "operationId": "ingest",
+        "summary": "Bulk-load memories (NDJSON in, streamed NDJSON out)",
+        "description": "Sibling of palace_store_batch over plain HTTP. Body is NDJSON, one StoreBatchItem per line (blank lines and lines starting with # are skipped). Processed in chunks of up to 256 items; the response streams one progress line (IngestChunkLine) per chunk as application/x-ndjson, then a final IngestDoneLine. A chunk that errors emits an IngestChunkLine with `error` set and ends the stream early (still HTTP 200, since headers are already sent). Body size capped by PALAZZO_MAX_INGEST_BYTES (default 64 MiB). Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "description": "NDJSON: one StoreBatchItem per line.",
+                "x-ndjson-item-schema": {
+                  "$ref": "#/components/schemas/StoreBatchItem"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Streamed NDJSON: zero or more IngestChunkLine, then one IngestDoneLine (or the stream ends early on an IngestChunkLine carrying `error`).",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/IngestChunkLine"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IngestDoneLine"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Empty body, or a line failed to parse as StoreBatchItem, e.g. \"parse error on line 3: ...\". (A failure mid-stream, after the 200 has started, is instead a trailing IngestChunkLine with `error` set.)"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        }
+      }
+    },
+    "/ingest": {
+      "post": {
+        "operationId": "ingestLegacy",
+        "summary": "Bulk-load memories (NDJSON in, streamed NDJSON out) (deprecated alias)",
+        "description": "Sibling of palace_store_batch over plain HTTP. Body is NDJSON, one StoreBatchItem per line (blank lines and lines starting with # are skipped). Processed in chunks of up to 256 items; the response streams one progress line (IngestChunkLine) per chunk as application/x-ndjson, then a final IngestDoneLine. A chunk that errors emits an IngestChunkLine with `error` set and ends the stream early (still HTTP 200, since headers are already sent). Body size capped by PALAZZO_MAX_INGEST_BYTES (default 64 MiB). Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /v1/ingest, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/ingest>; rel=\"successor-version\".",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "description": "NDJSON: one StoreBatchItem per line.",
+                "x-ndjson-item-schema": {
+                  "$ref": "#/components/schemas/StoreBatchItem"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Streamed NDJSON: zero or more IngestChunkLine, then one IngestDoneLine (or the stream ends early on an IngestChunkLine carrying `error`).",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/IngestChunkLine"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IngestDoneLine"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Empty body, or a line failed to parse as StoreBatchItem, e.g. \"parse error on line 3: ...\". (A failure mid-stream, after the 200 has started, is instead a trailing IngestChunkLine with `error` set.)"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/find": {
+      "get": {
+        "operationId": "find",
+        "summary": "Semantic search over the palace (HTTP sibling of palace_find)",
+        "description": "Same server-side embedding and filters as the palace_find MCP tool. Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Natural-language query, embedded with nomic-embed-text before search. Max 32768 bytes."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 10
+            },
+            "description": "REST default is 10 (the palace_find MCP tool defaults to 5); clamped to 1..=20."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match wing filter."
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match category filter."
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match room filter."
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match hall filter."
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match author filter (case-insensitive; authors are stored lowercased)."
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match filter on payload meta.version (requires a keyword index on meta.version, created automatically)."
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lower bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive upper bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "time_field",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "timestamp",
+                "event_time"
+              ],
+              "default": "timestamp"
+            },
+            "description": "Which timestamp field since/until and recency_half_life_days operate on."
+          },
+          {
+            "name": "recency_half_life_days",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Re-rank by score * exp(-age_days / half_life). Omit or 0 for pure cosine."
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Include memories superseded by a newer entry."
+          },
+          {
+            "name": "widen_on_miss",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "When a filter is set and the best hit scores below 0.5 cosine (or there are none), also search without those filters and append hits marked outside_filter:true. Default: the instance's PALAZZO_FIND_WIDEN."
+          },
+          {
+            "name": "min_score",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "Drop hits whose raw cosine is below this (judged before recency decay). Default: the instance's PALAZZO_FIND_MIN_SCORE (unset = keep everything)."
+          },
+          {
+            "name": "keywords",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Up to 8 exact tokens (e.g. error codes, table/batch names) to additionally require via a full-text index on `text`, fused with the vector search by Qdrant's RRF. Accepted as repeated params (keywords=a&keywords=b) or one comma-separated value (keywords=a,b). Presence of this param always enables hybrid search regardless of `hybrid`. When set, `score` on returned hits is an RRF fusion score (rank-based, not cosine) and `min_score`/the cosine threshold in `widen_on_miss` do not apply."
+          },
+          {
+            "name": "wing_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these wing values (OR, via Qdrant match:any). Combined with the singular `wing` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (wing_any=a&wing_any=b) or one comma-separated value (wing_any=a,b)."
+          },
+          {
+            "name": "category_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these category values (OR, via Qdrant match:any). Combined with the singular `category` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (category_any=a&category_any=b) or one comma-separated value (category_any=a,b)."
+          },
+          {
+            "name": "room_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these room values (OR, via Qdrant match:any). Combined with the singular `room` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (room_any=a&room_any=b) or one comma-separated value (room_any=a,b)."
+          },
+          {
+            "name": "hall_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these hall values (OR, via Qdrant match:any). Combined with the singular `hall` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (hall_any=a&hall_any=b) or one comma-separated value (hall_any=a,b)."
+          },
+          {
+            "name": "exclude_wing",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose wing matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_category",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose category matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_room",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose room matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_hall",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose hall matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "hybrid",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Enable hybrid keyword+vector search without passing explicit keywords: tokens containing a digit or `_`, ALL-CAPS tokens of 4+ letters, and \"quoted phrases\" are auto-extracted from `query` (max 8). Runs hybrid only if at least one keyword was extracted, otherwise behaves as plain vector search. Same score-semantics caveat as `keywords`. Default: the instance's PALAZZO_HYBRID_AUTO setting (off unless the operator enabled it) auto-extracts the same way even without hybrid=true, but still only when `keywords` is omitted."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "compact",
+                "full"
+              ]
+            },
+            "description": "compact = {hits:[CompactHit], dropped?}; full = array of Memory. Default: the instance's PALAZZO_COMPACT setting."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "full format (default unless the instance sets PALAZZO_COMPACT or the caller passes format=compact): an array of Memory. compact format: a CompactFindResult object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Memory"
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompactFindResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid format, bad since/until/time_field, or query too large."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        }
+      }
+    },
+    "/find": {
+      "get": {
+        "operationId": "findLegacy",
+        "summary": "Semantic search over the palace (HTTP sibling of palace_find) (deprecated alias)",
+        "description": "Same server-side embedding and filters as the palace_find MCP tool. Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /v1/find, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/find>; rel=\"successor-version\".",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Natural-language query, embedded with nomic-embed-text before search. Max 32768 bytes."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 10
+            },
+            "description": "REST default is 10 (the palace_find MCP tool defaults to 5); clamped to 1..=20."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match wing filter."
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match category filter."
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match room filter."
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match hall filter."
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match author filter (case-insensitive; authors are stored lowercased)."
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match filter on payload meta.version (requires a keyword index on meta.version, created automatically)."
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lower bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive upper bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "time_field",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "timestamp",
+                "event_time"
+              ],
+              "default": "timestamp"
+            },
+            "description": "Which timestamp field since/until and recency_half_life_days operate on."
+          },
+          {
+            "name": "recency_half_life_days",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Re-rank by score * exp(-age_days / half_life). Omit or 0 for pure cosine."
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Include memories superseded by a newer entry."
+          },
+          {
+            "name": "widen_on_miss",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "When a filter is set and the best hit scores below 0.5 cosine (or there are none), also search without those filters and append hits marked outside_filter:true. Default: the instance's PALAZZO_FIND_WIDEN."
+          },
+          {
+            "name": "min_score",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "Drop hits whose raw cosine is below this (judged before recency decay). Default: the instance's PALAZZO_FIND_MIN_SCORE (unset = keep everything)."
+          },
+          {
+            "name": "keywords",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Up to 8 exact tokens (e.g. error codes, table/batch names) to additionally require via a full-text index on `text`, fused with the vector search by Qdrant's RRF. Accepted as repeated params (keywords=a&keywords=b) or one comma-separated value (keywords=a,b). Presence of this param always enables hybrid search regardless of `hybrid`. When set, `score` on returned hits is an RRF fusion score (rank-based, not cosine) and `min_score`/the cosine threshold in `widen_on_miss` do not apply."
+          },
+          {
+            "name": "wing_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these wing values (OR, via Qdrant match:any). Combined with the singular `wing` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (wing_any=a&wing_any=b) or one comma-separated value (wing_any=a,b)."
+          },
+          {
+            "name": "category_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these category values (OR, via Qdrant match:any). Combined with the singular `category` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (category_any=a&category_any=b) or one comma-separated value (category_any=a,b)."
+          },
+          {
+            "name": "room_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these room values (OR, via Qdrant match:any). Combined with the singular `room` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (room_any=a&room_any=b) or one comma-separated value (room_any=a,b)."
+          },
+          {
+            "name": "hall_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these hall values (OR, via Qdrant match:any). Combined with the singular `hall` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (hall_any=a&hall_any=b) or one comma-separated value (hall_any=a,b)."
+          },
+          {
+            "name": "exclude_wing",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose wing matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_category",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose category matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_room",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose room matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_hall",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose hall matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "hybrid",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Enable hybrid keyword+vector search without passing explicit keywords: tokens containing a digit or `_`, ALL-CAPS tokens of 4+ letters, and \"quoted phrases\" are auto-extracted from `query` (max 8). Runs hybrid only if at least one keyword was extracted, otherwise behaves as plain vector search. Same score-semantics caveat as `keywords`. Default: the instance's PALAZZO_HYBRID_AUTO setting (off unless the operator enabled it) auto-extracts the same way even without hybrid=true, but still only when `keywords` is omitted."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "compact",
+                "full"
+              ]
+            },
+            "description": "compact = {hits:[CompactHit], dropped?}; full = array of Memory. Default: the instance's PALAZZO_COMPACT setting."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "full format (default unless the instance sets PALAZZO_COMPACT or the caller passes format=compact): an array of Memory. compact format: a CompactFindResult object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Memory"
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompactFindResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid format, bad since/until/time_field, or query too large."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/stats": {
+      "get": {
+        "operationId": "stats",
+        "summary": "Palace stats (HTTP sibling of palace_status)",
+        "description": "Collection name, total point count, and facet counts by wing/hall/category, plus the running version and embedder backend. Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Qdrant unreachable."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        }
+      }
+    },
+    "/stats": {
+      "get": {
+        "operationId": "statsLegacy",
+        "summary": "Palace stats (HTTP sibling of palace_status) (deprecated alias)",
+        "description": "Collection name, total point count, and facet counts by wing/hall/category, plus the running version and embedder backend. Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /v1/stats, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/stats>; rel=\"successor-version\".",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Qdrant unreachable."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/export": {
+      "get": {
+        "operationId": "export",
+        "summary": "Stream the collection as NDJSON",
+        "description": "Scrolls the whole (filtered) collection via Qdrant's scroll API and streams it as application/x-ndjson, one ExportPoint per line, 256 points per page. Never requires auth, even when PALAZZO_AUTH=email.",
+        "parameters": [
+          {
+            "name": "vectors",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            },
+            "description": "Include the 768-dim embedding vector on each point."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streamed NDJSON of ExportPoint. A mid-stream error is emitted as a trailing {\"error\": \"...\"} line (still HTTP 200).",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportPoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "since/until not RFC3339 second-precision UTC."
+          }
+        }
+      }
+    },
+    "/export": {
+      "get": {
+        "operationId": "exportLegacy",
+        "summary": "Stream the collection as NDJSON (deprecated alias)",
+        "description": "Scrolls the whole (filtered) collection via Qdrant's scroll API and streams it as application/x-ndjson, one ExportPoint per line, 256 points per page. Never requires auth, even when PALAZZO_AUTH=email. Deprecated alias of /v1/export, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/export>; rel=\"successor-version\".",
+        "parameters": [
+          {
+            "name": "vectors",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            },
+            "description": "Include the 768-dim embedding vector on each point."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streamed NDJSON of ExportPoint. A mid-stream error is emitted as a trailing {\"error\": \"...\"} line (still HTTP 200).",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportPoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "since/until not RFC3339 second-precision UTC."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "operationId": "v1Embeddings",
+        "summary": "OpenAI-compatible embeddings",
+        "description": "OpenAI-compatible POST /v1/embeddings over the shared fastembed embedder (nomic-embed-text-v1.5). Adds the model's search_query:/search_document: instruction prefix (the palace's own palace_* tools deliberately run prefix-free, so this is a DIFFERENT vector space — never mix results between the two). Never requires auth.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbeddingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmbeddingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty input, too many inputs (max 512), or an input over 32768 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "v1Models",
+        "summary": "OpenAI-compatible model list",
+        "description": "Lists nomic-embed-text and its -query/-document aliases; also nomic-embed-vision-v1.5 when PALAZZO_VISION=1. Never requires auth.",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/image-embeddings": {
+      "post": {
+        "operationId": "v1ImageEmbeddings",
+        "summary": "Image embeddings (vision)",
+        "description": "Only when PALAZZO_VISION=1 (the model loads lazily on first request). OpenAI-shaped embeddings response over nomic-embed-vision-v1.5. Never requires auth. Own body-size cap (images are far larger than the default 2 MiB axum limit): ~16 images * 8 MiB each, base64-inflated.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageEmbeddingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmbeddingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Empty input, too many images (max 16), or an unreadable/oversized/unsupported-format image."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Embedder error."
+          }
+        }
+      }
+    },
+    "/v1/images": {
+      "post": {
+        "operationId": "imagesIngest",
+        "summary": "Bulk-load image memories (NDJSON)",
+        "description": "The /ingest of the image collection. Only served when image memories are attached (PALAZZO_VISION=1); 404 otherwise. Body is NDJSON, one StoreImageArgs per line, max 16 lines (same request-size reasoning as POST /v1/image-embeddings). Unlike /ingest this is NOT streamed: the whole body is processed before one JSON response. Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "description": "NDJSON: one StoreImageArgs per line, max 16.",
+                "x-ndjson-item-schema": {
+                  "$ref": "#/components/schemas/StoreImageArgs"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImagesBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Malformed NDJSON body."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Image memories are disabled on this instance (set PALAZZO_VISION=1)."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        }
+      }
+    },
+    "/images": {
+      "post": {
+        "operationId": "imagesIngestLegacy",
+        "summary": "Bulk-load image memories (NDJSON) (deprecated alias)",
+        "description": "The /ingest of the image collection. Only served when image memories are attached (PALAZZO_VISION=1); 404 otherwise. Body is NDJSON, one StoreImageArgs per line, max 16 lines (same request-size reasoning as POST /v1/image-embeddings). Unlike /ingest this is NOT streamed: the whole body is processed before one JSON response. Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /v1/images, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/images>; rel=\"successor-version\".",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "description": "NDJSON: one StoreImageArgs per line, max 16.",
+                "x-ndjson-item-schema": {
+                  "$ref": "#/components/schemas/StoreImageArgs"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImagesBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Malformed NDJSON body."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Image memories are disabled on this instance (set PALAZZO_VISION=1)."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token (only when PALAZZO_AUTH=email or oidc)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/mcp": {
+      "post": {
+        "operationId": "mcpRpc",
+        "summary": "MCP JSON-RPC call (Streamable HTTP transport)",
+        "description": "The Model Context Protocol server, served over the Streamable HTTP transport (JSON-RPC 2.0). Carries every palace_* tool call (palace_store, palace_find, palace_store_batch, palace_recall, palace_status, palace_taxonomy, palace_check_duplicate, palace_supersede, palace_delete, palace_delete_by_filter, palace_gain, palace_browse, and — when PALAZZO_VISION=1 — palace_store_image/palace_find_images/palace_delete_images). Documented here as a transport operation, not as individual JSON-RPC methods: see the MCP spec for the JSON-RPC envelope and each palace_* tool's own input schema (served by the MCP `tools/list` method). Gated by bearer auth when PALAZZO_AUTH=email or oidc (401 points the client at GET /.well-known/oauth-protected-resource).",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "A JSON-RPC 2.0 request or notification."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A JSON-RPC 2.0 response, or an SSE stream of them for a call that emits server-initiated messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A JSON-RPC 2.0 response."
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "SSE stream of JSON-RPC 2.0 messages."
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          }
+        }
+      },
+      "get": {
+        "operationId": "mcpStream",
+        "summary": "MCP standalone SSE stream (legacy session mode)",
+        "description": "Opens a standalone SSE stream for a session created by a prior POST, when PALAZZO_LEGACY_SESSION_MODE is true (the default). Modern clients use the stateless POST path instead. Gated by bearer auth when PALAZZO_AUTH=email.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream of JSON-RPC 2.0 messages.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          },
+          "405": {
+            "description": "Method not allowed when PALAZZO_LEGACY_SESSION_MODE=false.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "mcpEndSession",
+        "summary": "Terminate an MCP session",
+        "description": "Ends the session named by the Mcp-Session-Id header. Gated by bearer auth when PALAZZO_AUTH=email.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session terminated."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          }
+        }
+      }
+    },
+    "/whoami": {
+      "get": {
+        "operationId": "whoamiForm",
+        "summary": "Token-mint form (paste-token auth path)",
+        "description": "Only mounted when PALAZZO_AUTH=email. Serves an HTML form for minting a static bearer token by email.",
+        "responses": {
+          "200": {
+            "description": "HTML form.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "whoamiMint",
+        "summary": "Mint a static bearer token",
+        "description": "Only mounted when PALAZZO_AUTH=email. Validates the email against PALAZZO_ALLOWED_EMAIL_DOMAINS and mints a token (lifetime PALAZZO_TOKEN_TTL_SECS, default ~30d), shown on an HTML page for the caller to paste into their MCP client config.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "email"
+                ],
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "HTML page showing the minted token.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Email rejected (wrong domain or malformed).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/oauth-protected-resource": {
+      "get": {
+        "operationId": "oauthProtectedResource",
+        "summary": "RFC 9728 protected-resource metadata",
+        "description": "Mounted when PALAZZO_AUTH=email or PALAZZO_AUTH=oidc. In email mode, points MCP clients at this server's own built-in authorization server. In oidc mode, points them at the external issuer configured via PALAZZO_OIDC_ISSUER instead — palazzo validates that issuer's tokens but never mints its own.",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectedResourceMetadata"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/oauth-authorization-server": {
+      "get": {
+        "operationId": "oauthAuthorizationServer",
+        "summary": "RFC 8414 authorization-server metadata",
+        "description": "Only mounted when PALAZZO_AUTH=email.",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizationServerMetadata"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/register": {
+      "post": {
+        "operationId": "oauthRegister",
+        "summary": "RFC 7591 Dynamic Client Registration",
+        "description": "Only mounted when PALAZZO_AUTH=email. palazzo is its own authorization server and every client is a public PKCE client, so any registration is accepted and nothing is persisted server-side beyond the returned client_id.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientRegistrationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientRegistrationResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/authorize": {
+      "get": {
+        "operationId": "oauthAuthorizeForm",
+        "summary": "Authorization endpoint — login form",
+        "description": "Only mounted when PALAZZO_AUTH=email. Requires PKCE (code_challenge_method=S256). Serves an email-login HTML form carrying the OAuth params as hidden fields.",
+        "parameters": [
+          {
+            "name": "redirect_uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Loopback (http://localhost|127.0.0.1|[::1]) or any https URI."
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "S256"
+              ]
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "client_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "HTML login form.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/invalid PKCE params, or an invalid redirect_uri.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "oauthAuthorizeSubmit",
+        "summary": "Authorization endpoint — login submit",
+        "description": "Only mounted when PALAZZO_AUTH=email. Validates the email against PALAZZO_ALLOWED_EMAIL_DOMAINS, mints a one-time code bound to the PKCE challenge and redirect_uri, and 302-redirects back to redirect_uri with ?code=...&state=....",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "email",
+                  "redirect_uri",
+                  "code_challenge",
+                  "state"
+                ],
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email"
+                  },
+                  "redirect_uri": {
+                    "type": "string"
+                  },
+                  "code_challenge": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "302": {
+            "description": "Redirect to redirect_uri with code and state."
+          },
+          "400": {
+            "description": "Email rejected, or invalid redirect_uri.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many pending authorizations; retry shortly.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/token": {
+      "post": {
+        "operationId": "oauthToken",
+        "summary": "Token endpoint",
+        "description": "Only mounted when PALAZZO_AUTH=email. authorization_code (with PKCE verification) and refresh_token grants. Issues a short-lived access token and a long-lived refresh token, both palazzo-minted HS256 tokens.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "grant_type"
+                ],
+                "properties": {
+                  "grant_type": {
+                    "type": "string",
+                    "enum": [
+                      "authorization_code",
+                      "refresh_token"
+                    ]
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "code_verifier": {
+                    "type": "string"
+                  },
+                  "redirect_uri": {
+                    "type": "string"
+                  },
+                  "refresh_token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_grant or unsupported_grant_type.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/docs/{external_id}": {
+      "put": {
+        "operationId": "docsPut",
+        "summary": "Create or update a document by caller-supplied key",
+        "description": "Service /docs API (not for MCP agents): Ed25519 service-token auth, rw mode required. Same text + same metadata -> unchanged. Same text, new metadata -> updated (payload rewritten, no re-embed). New text -> replaced (new point written, old one superseded and kept for audit).",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "docsGet",
+        "summary": "Fetch the current document for a key",
+        "description": "Service /docs API. Ed25519 service-token auth, ro or rw mode.",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocPoint"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "docsDelete",
+        "summary": "Hard-delete every point of a key",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required. Deletes current + superseded history, each WAL-logged with its full payload first. Vectors are not recoverable.",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "WAL-logged. Default: \"deleted via /docs by service <name>\"."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocDeleteResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs/{external_id}": {
+      "put": {
+        "operationId": "docsPutLegacy",
+        "summary": "Create or update a document by caller-supplied key (deprecated alias)",
+        "description": "Service /docs API (not for MCP agents): Ed25519 service-token auth, rw mode required. Same text + same metadata -> unchanged. Same text, new metadata -> updated (payload rewritten, no re-embed). New text -> replaced (new point written, old one superseded and kept for audit). Deprecated alias of /v1/docs/{external_id}, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/{external_id}>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      },
+      "get": {
+        "operationId": "docsGetLegacy",
+        "summary": "Fetch the current document for a key (deprecated alias)",
+        "description": "Service /docs API. Ed25519 service-token auth, ro or rw mode. Deprecated alias of /v1/docs/{external_id}, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/{external_id}>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocPoint"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      },
+      "delete": {
+        "operationId": "docsDeleteLegacy",
+        "summary": "Hard-delete every point of a key (deprecated alias)",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required. Deletes current + superseded history, each WAL-logged with its full payload first. Vectors are not recoverable. Deprecated alias of /v1/docs/{external_id}, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/{external_id}>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+            },
+            "description": "Caller-supplied stable key, unique among a wing's current (not superseded) points. 1-128 bytes, [A-Za-z0-9._:@-] only; \"batch\", \"delete\", \"search\" are reserved."
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "WAL-logged. Default: \"deleted via /docs by service <name>\"."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocDeleteResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/docs/batch": {
+      "post": {
+        "operationId": "docsBatch",
+        "summary": "Create/update up to 256 documents in one call",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required. Items are applied sequentially and in order; per-item failures don't abort the batch.",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsBatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsBatchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs/batch": {
+      "post": {
+        "operationId": "docsBatchLegacy",
+        "summary": "Create/update up to 256 documents in one call (deprecated alias)",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required. Items are applied sequentially and in order; per-item failures don't abort the batch. Deprecated alias of /v1/docs/batch, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/batch>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsBatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsBatchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/docs/delete": {
+      "post": {
+        "operationId": "docsBatchDelete",
+        "summary": "Hard-delete up to 256 keys in one call",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required.",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsBatchDeleteBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsBatchDeleteResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs/delete": {
+      "post": {
+        "operationId": "docsBatchDeleteLegacy",
+        "summary": "Hard-delete up to 256 keys in one call (deprecated alias)",
+        "description": "Service /docs API. Ed25519 service-token auth, rw mode required. Deprecated alias of /v1/docs/delete, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/delete>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsBatchDeleteBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsBatchDeleteResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/docs/search": {
+      "post": {
+        "operationId": "docsSearch",
+        "summary": "Semantic search within a service's own wing",
+        "description": "Service /docs API. Ed25519 service-token auth, ro or rw mode. Confined server-side to the token's wing; scope picks which room:hall pairs within it to search.",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsSearchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Memory"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs/search": {
+      "post": {
+        "operationId": "docsSearchLegacy",
+        "summary": "Semantic search within a service's own wing (deprecated alias)",
+        "description": "Service /docs API. Ed25519 service-token auth, ro or rw mode. Confined server-side to the token's wing; scope picks which room:hall pairs within it to search. Deprecated alias of /v1/docs/search, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/docs/search>; rel=\"successor-version\".",
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocsSearchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Memory"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/admin/service-tokens/revoke": {
+      "post": {
+        "operationId": "adminRevokeServiceToken",
+        "summary": "Revoke a service or admin token by jti",
+        "description": "Admin-token auth (separate, short-lived token type, max 1h TTL). Appends to the on-disk revocation list, re-read every few seconds by every verifier (including token-gated extra collections sharing this process).",
+        "security": [
+          {
+            "adminToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/service-tokens/revoke": {
+      "post": {
+        "operationId": "adminRevokeServiceTokenLegacy",
+        "summary": "Revoke a service or admin token by jti (deprecated alias)",
+        "description": "Admin-token auth (separate, short-lived token type, max 1h TTL). Appends to the on-disk revocation list, re-read every few seconds by every verifier (including token-gated extra collections sharing this process). Deprecated alias of /v1/admin/service-tokens/revoke, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/admin/service-tokens/revoke>; rel=\"successor-version\".",
+        "security": [
+          {
+            "adminToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/v1/admin/service-tokens/revoked": {
+      "get": {
+        "operationId": "adminListRevokedServiceTokens",
+        "summary": "List revoked token jtis",
+        "description": "Admin-token auth.",
+        "security": [
+          {
+            "adminToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/service-tokens/revoked": {
+      "get": {
+        "operationId": "adminListRevokedServiceTokensLegacy",
+        "summary": "List revoked token jtis (deprecated alias)",
+        "description": "Admin-token auth. Deprecated alias of /v1/admin/service-tokens/revoked, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </v1/admin/service-tokens/revoked>; rel=\"successor-version\".",
+        "security": [
+          {
+            "adminToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error. Shape: {\"error\":{\"code\",\"message\"}}.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocsError"
+                }
+              }
+            }
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/health/live": {
+      "get": {
+        "operationId": "healthLive",
+        "summary": "Liveness probe",
+        "description": "200 while the process is up and serving. Never checks dependencies, so a Qdrant outage does not get the pod restarted.",
+        "responses": {
+          "200": {
+            "description": "Process alive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "version"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "const": "ok"
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "`<semver>+<sha8>`"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "healthReady",
+        "summary": "Readiness probe",
+        "description": "200 when Qdrant answered the last health check (polled every 30 s), 503 otherwise, so traffic stops reaching a pod that cannot serve searches. The embedding model is loaded before the listener binds.",
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "qdrant",
+                    "version"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ready",
+                        "unavailable"
+                      ]
+                    },
+                    "qdrant": {
+                      "type": "string",
+                      "enum": [
+                        "up",
+                        "down"
+                      ]
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Qdrant unreachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "qdrant",
+                    "version"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ready",
+                        "unavailable"
+                      ]
+                    },
+                    "qdrant": {
+                      "type": "string",
+                      "enum": [
+                        "up",
+                        "down"
+                      ]
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{extra}/v1/find": {
+      "get": {
+        "operationId": "extraFind",
+        "summary": "Semantic search in an extra collection",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Same server-side embedding and filters as the palace_find MCP tool. Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Natural-language query, embedded with nomic-embed-text before search. Max 32768 bytes."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 10
+            },
+            "description": "REST default is 10 (the palace_find MCP tool defaults to 5); clamped to 1..=20."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match wing filter."
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match category filter."
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match room filter."
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match hall filter."
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match author filter (case-insensitive; authors are stored lowercased)."
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match filter on payload meta.version (requires a keyword index on meta.version, created automatically)."
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lower bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive upper bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "time_field",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "timestamp",
+                "event_time"
+              ],
+              "default": "timestamp"
+            },
+            "description": "Which timestamp field since/until and recency_half_life_days operate on."
+          },
+          {
+            "name": "recency_half_life_days",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Re-rank by score * exp(-age_days / half_life). Omit or 0 for pure cosine."
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Include memories superseded by a newer entry."
+          },
+          {
+            "name": "widen_on_miss",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "When a filter is set and the best hit scores below 0.5 cosine (or there are none), also search without those filters and append hits marked outside_filter:true. Default: the instance's PALAZZO_FIND_WIDEN."
+          },
+          {
+            "name": "min_score",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "Drop hits whose raw cosine is below this (judged before recency decay). Default: the instance's PALAZZO_FIND_MIN_SCORE (unset = keep everything)."
+          },
+          {
+            "name": "keywords",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Up to 8 exact tokens (e.g. error codes, table/batch names) to additionally require via a full-text index on `text`, fused with the vector search by Qdrant's RRF. Accepted as repeated params (keywords=a&keywords=b) or one comma-separated value (keywords=a,b). Presence of this param always enables hybrid search regardless of `hybrid`. When set, `score` on returned hits is an RRF fusion score (rank-based, not cosine) and `min_score`/the cosine threshold in `widen_on_miss` do not apply."
+          },
+          {
+            "name": "wing_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these wing values (OR, via Qdrant match:any). Combined with the singular `wing` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (wing_any=a&wing_any=b) or one comma-separated value (wing_any=a,b)."
+          },
+          {
+            "name": "category_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these category values (OR, via Qdrant match:any). Combined with the singular `category` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (category_any=a&category_any=b) or one comma-separated value (category_any=a,b)."
+          },
+          {
+            "name": "room_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these room values (OR, via Qdrant match:any). Combined with the singular `room` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (room_any=a&room_any=b) or one comma-separated value (room_any=a,b)."
+          },
+          {
+            "name": "hall_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these hall values (OR, via Qdrant match:any). Combined with the singular `hall` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (hall_any=a&hall_any=b) or one comma-separated value (hall_any=a,b)."
+          },
+          {
+            "name": "exclude_wing",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose wing matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_category",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose category matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_room",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose room matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_hall",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose hall matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "hybrid",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Enable hybrid keyword+vector search without passing explicit keywords: tokens containing a digit or `_`, ALL-CAPS tokens of 4+ letters, and \"quoted phrases\" are auto-extracted from `query` (max 8). Runs hybrid only if at least one keyword was extracted, otherwise behaves as plain vector search. Same score-semantics caveat as `keywords`. Default: the instance's PALAZZO_HYBRID_AUTO setting (off unless the operator enabled it) auto-extracts the same way even without hybrid=true, but still only when `keywords` is omitted."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "compact",
+                "full"
+              ]
+            },
+            "description": "compact = {hits:[CompactHit], dropped?}; full = array of Memory. Default: the instance's PALAZZO_COMPACT setting."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "full format (default unless the instance sets PALAZZO_COMPACT or the caller passes format=compact): an array of Memory. compact format: a CompactFindResult object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Memory"
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompactFindResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid format, bad since/until/time_field, or query too large. Plain text."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired, revoked or wrong-audience token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        }
+      }
+    },
+    "/{extra}/find": {
+      "get": {
+        "operationId": "extraFindLegacy",
+        "summary": "Semantic search in an extra collection (deprecated alias)",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Same server-side embedding and filters as the palace_find MCP tool. Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /{extra}/v1/find, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </{extra}/v1/find>; rel=\"successor-version\".",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Natural-language query, embedded with nomic-embed-text before search. Max 32768 bytes."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 10
+            },
+            "description": "REST default is 10 (the palace_find MCP tool defaults to 5); clamped to 1..=20."
+          },
+          {
+            "name": "wing",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match wing filter."
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match category filter."
+          },
+          {
+            "name": "room",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match room filter."
+          },
+          {
+            "name": "hall",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match hall filter."
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match author filter (case-insensitive; authors are stored lowercased)."
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact-match filter on payload meta.version (requires a keyword index on meta.version, created automatically)."
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive lower bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive upper bound on time_field (RFC3339 second-precision UTC)."
+          },
+          {
+            "name": "time_field",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "timestamp",
+                "event_time"
+              ],
+              "default": "timestamp"
+            },
+            "description": "Which timestamp field since/until and recency_half_life_days operate on."
+          },
+          {
+            "name": "recency_half_life_days",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Re-rank by score * exp(-age_days / half_life). Omit or 0 for pure cosine."
+          },
+          {
+            "name": "include_superseded",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Include memories superseded by a newer entry."
+          },
+          {
+            "name": "widen_on_miss",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "When a filter is set and the best hit scores below 0.5 cosine (or there are none), also search without those filters and append hits marked outside_filter:true. Default: the instance's PALAZZO_FIND_WIDEN."
+          },
+          {
+            "name": "min_score",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "Drop hits whose raw cosine is below this (judged before recency decay). Default: the instance's PALAZZO_FIND_MIN_SCORE (unset = keep everything)."
+          },
+          {
+            "name": "keywords",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Up to 8 exact tokens (e.g. error codes, table/batch names) to additionally require via a full-text index on `text`, fused with the vector search by Qdrant's RRF. Accepted as repeated params (keywords=a&keywords=b) or one comma-separated value (keywords=a,b). Presence of this param always enables hybrid search regardless of `hybrid`. When set, `score` on returned hits is an RRF fusion score (rank-based, not cosine) and `min_score`/the cosine threshold in `widen_on_miss` do not apply."
+          },
+          {
+            "name": "wing_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these wing values (OR, via Qdrant match:any). Combined with the singular `wing` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (wing_any=a&wing_any=b) or one comma-separated value (wing_any=a,b)."
+          },
+          {
+            "name": "category_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these category values (OR, via Qdrant match:any). Combined with the singular `category` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (category_any=a&category_any=b) or one comma-separated value (category_any=a,b)."
+          },
+          {
+            "name": "room_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these room values (OR, via Qdrant match:any). Combined with the singular `room` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (room_any=a&room_any=b) or one comma-separated value (room_any=a,b)."
+          },
+          {
+            "name": "hall_any",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Match ANY of these hall values (OR, via Qdrant match:any). Combined with the singular `hall` filter as AND when both are given. Up to 16 values, each validated like a tag (trimmed, non-empty, <=64 bytes). Accepted as repeated params (hall_any=a&hall_any=b) or one comma-separated value (hall_any=a,b)."
+          },
+          {
+            "name": "exclude_wing",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose wing matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_category",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose category matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_room",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose room matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "exclude_hall",
+            "in": "query",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "style": "form",
+            "explode": true,
+            "description": "Exclude any hit whose hall matches one of these values (must_not). Up to 16 values, same validation as the _any filters. In compact format, `excluded` on the response reports how many hits this removed, per excluded value — see CompactFindResult. Ignored (not relaxed) by widen_on_miss: an exclusion is an explicit wish, so the widened, unfiltered re-search still honors it."
+          },
+          {
+            "name": "hybrid",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Enable hybrid keyword+vector search without passing explicit keywords: tokens containing a digit or `_`, ALL-CAPS tokens of 4+ letters, and \"quoted phrases\" are auto-extracted from `query` (max 8). Runs hybrid only if at least one keyword was extracted, otherwise behaves as plain vector search. Same score-semantics caveat as `keywords`. Default: the instance's PALAZZO_HYBRID_AUTO setting (off unless the operator enabled it) auto-extracts the same way even without hybrid=true, but still only when `keywords` is omitted."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "compact",
+                "full"
+              ]
+            },
+            "description": "compact = {hits:[CompactHit], dropped?}; full = array of Memory. Default: the instance's PALAZZO_COMPACT setting."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "full format (default unless the instance sets PALAZZO_COMPACT or the caller passes format=compact): an array of Memory. compact format: a CompactFindResult object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Memory"
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompactFindResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid format, bad since/until/time_field, or query too large. Plain text."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired, revoked or wrong-audience token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "deprecated": true
+      }
+    },
+    "/{extra}/v1/stats": {
+      "get": {
+        "operationId": "extraStats",
+        "summary": "Stats of an extra collection",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Collection name, total point count, and facet counts by wing/hall/category, plus the running version and embedder backend. Gated by bearer auth when PALAZZO_AUTH=email or oidc.",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Qdrant unreachable."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired, revoked or wrong-audience token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          }
+        ]
+      }
+    },
+    "/{extra}/stats": {
+      "get": {
+        "operationId": "extraStatsLegacy",
+        "summary": "Stats of an extra collection (deprecated alias)",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Collection name, total point count, and facet counts by wing/hall/category, plus the running version and embedder backend. Gated by bearer auth when PALAZZO_AUTH=email or oidc. Deprecated alias of /{extra}/v1/stats, kept for one version: same handler, same gate, same behaviour, plus the response headers Deprecation: true and Link: </{extra}/v1/stats>; rel=\"successor-version\".",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Qdrant unreachable."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, invalid, expired, revoked or wrong-audience token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          }
+        ],
+        "deprecated": true
+      }
+    },
+    "/{extra}/mcp": {
+      "post": {
+        "operationId": "extraMcpPost",
+        "summary": "MCP JSON-RPC call (Streamable HTTP transport) (extra collection)",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. The Model Context Protocol server, served over the Streamable HTTP transport (JSON-RPC 2.0). Carries every palace_* tool call (palace_store, palace_find, palace_store_batch, palace_recall, palace_status, palace_taxonomy, palace_check_duplicate, palace_supersede, palace_delete, palace_delete_by_filter, palace_gain, palace_browse, and — when PALAZZO_VISION=1 — palace_store_image/palace_find_images/palace_delete_images). Documented here as a transport operation, not as individual JSON-RPC methods: see the MCP spec for the JSON-RPC envelope and each palace_* tool's own input schema (served by the MCP `tools/list` method). Gated by bearer auth when PALAZZO_AUTH=email (401 points the client at GET /.well-known/oauth-protected-resource).",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "A JSON-RPC 2.0 request or notification."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A JSON-RPC 2.0 response, or an SSE stream of them for a call that emits server-initiated messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A JSON-RPC 2.0 response."
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "SSE stream of JSON-RPC 2.0 messages."
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          }
+        ]
+      },
+      "get": {
+        "operationId": "extraMcpGet",
+        "summary": "MCP standalone SSE stream (legacy session mode) (extra collection)",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Opens a standalone SSE stream for a session created by a prior POST, when PALAZZO_LEGACY_SESSION_MODE is true (the default). Modern clients use the stateless POST path instead. Gated by bearer auth when PALAZZO_AUTH=email.",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream of JSON-RPC 2.0 messages.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          },
+          "405": {
+            "description": "Method not allowed when PALAZZO_LEGACY_SESSION_MODE=false.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "extraMcpDelete",
+        "summary": "Terminate an MCP session (extra collection)",
+        "description": "Same as the main-palace operation, served for an extra collection mounted with PALAZZO_EXTRA_COLLECTIONS. Only exists for configured extras whose collection exists. Ends the session named by the Mcp-Session-Id header. Gated by bearer auth when PALAZZO_AUTH=email.",
+        "security": [
+          {
+            "extraToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session terminated."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Read-only token on a writable extra."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No trusted service key on this instance (`not_enabled`)."
+          }
+        },
+        "parameters": [
+          {
+            "name": "extra",
+            "in": "path",
+            "required": true,
+            "description": "Extra collection route name, from PALAZZO_EXTRA_COLLECTIONS (`name=collection[:ro]`).",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "palazzo-minted HS256 token (PALAZZO_AUTH=email): either an OAuth access token from POST /token, or a static token minted at GET/POST /whoami. Applies to /mcp, /ingest, /find, /stats, /images and /openapi.json when auth is enabled; a no-op (no auth required) when PALAZZO_AUTH=off."
+      },
+      "serviceToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Ed25519-signed JWT (alg EdDSA, typ palazzo-svc), minted offline by whoever holds the private key. Bound to one wing and a mode (rw|ro). Required on every /docs/* route. 404 not_enabled when no public key is trusted by this instance."
+      },
+      "adminToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Ed25519-signed JWT (typ palazzo-admin), short-lived (max 1h). Only valid for /admin/service-tokens/*."
+      },
+      "extraToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT (EdDSA)",
+        "description": "Ed25519 service token (`typ: palazzo-svc`) whose `aud` is exactly the extra collection's name. Required on every `/{extra}/…` route whatever PALAZZO_AUTH says; tokens without `aud` are refused. A writable extra also needs `mode: rw`."
+      }
+    },
+    "schemas": {
+      "Memory": {
+        "type": "object",
+        "description": "A point as returned to MCP/HTTP callers — the structured view of a palace memory.",
+        "required": [
+          "id",
+          "text",
+          "category",
+          "wing",
+          "room",
+          "hall",
+          "timestamp"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "score": {
+            "type": "number",
+            "format": "float",
+            "description": "Cosine similarity, present on search results only."
+          },
+          "text": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "wing": {
+            "type": "string"
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC3339 UTC, write time."
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC3339 UTC — when the underlying event actually happened, distinct from timestamp. Absent when unset."
+          },
+          "session": {
+            "type": "string"
+          },
+          "source_file": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string",
+            "description": "Email stamped at write time when PALAZZO_AUTH=email. Absent otherwise."
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Set by palace_supersede. Absent means still current."
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64"
+            }
+          },
+          "superseded_by": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "superseded_reason": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string",
+            "description": "Caller-supplied stable key (service /docs API). Absent on ordinary memories."
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "outside_filter": {
+            "type": "boolean",
+            "description": "Set on palace_find/GET /find hits from the widen-on-miss fallback: matched only once wing/room/hall/category filters were dropped."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 UTC creation time. Absent on points written before v0.16 until `palazzo backfill-timestamps` runs."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 UTC time of the last payload change (supersede, /docs metadata update)."
+          }
+        }
+      },
+      "ExportPoint": {
+        "type": "object",
+        "description": "A point as streamed by GET /export — like Memory but with an optional raw vector and no score.",
+        "required": [
+          "id",
+          "text",
+          "category",
+          "wing",
+          "room",
+          "hall",
+          "timestamp"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "text": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "wing": {
+            "type": "string"
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "session": {
+            "type": "string"
+          },
+          "source_file": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64"
+            }
+          },
+          "superseded_by": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "superseded_reason": {
+            "type": "string"
+          },
+          "vector": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "768-dim embedding. Present unless vectors=false."
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CompactHit": {
+        "type": "object",
+        "description": "One hit in compact GET /find output: the fields an agent actually reads, plus a query-centred snippet instead of the whole memory text.",
+        "required": [
+          "id",
+          "room",
+          "hall",
+          "date",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "score": {
+            "type": "number",
+            "format": "float",
+            "description": "Cosine similarity rounded to 2 decimal places."
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string",
+            "format": "date",
+            "description": "First 10 chars of timestamp (YYYY-MM-DD)."
+          },
+          "event_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "True if this memory has been superseded by a newer entry."
+          },
+          "wing": {
+            "type": "string",
+            "description": "Present only when outside_filter is true."
+          },
+          "outside_filter": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string",
+            "description": "~400-character snippet centred on the query terms, or the whole text if it already fits."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when text is a snippet rather than the full memory (fetch the whole thing with palace_recall)."
+          }
+        }
+      },
+      "CompactFindResult": {
+        "type": "object",
+        "description": "Compact-format body of GET /find (format=compact, or the instance default PALAZZO_COMPACT=1).",
+        "required": [
+          "hits"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompactHit"
+            }
+          },
+          "dropped": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "Hits dropped by min_score. Omitted when zero."
+          },
+          "excluded": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "uint64"
+            },
+            "description": "Present only when the call set at least one exclude_* filter. Maps \"<field>:<value>\" (e.g. \"wing:support\") to the number of excluded-scope hits that would have entered the top-`limit` of the unexcluded result — computed with one extra Qdrant query restricted to the excluded scope, bucketed per excluded value from the returned payloads. full format never includes this field."
+          }
+        }
+      },
+      "StoreBatchItem": {
+        "type": "object",
+        "description": "One memory as accepted by POST /ingest (one NDJSON line) — same shape as the palace_store_batch MCP tool's items.",
+        "required": [
+          "text",
+          "category",
+          "wing",
+          "room",
+          "hall"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "The memory to file, verbatim. Max 32768 bytes."
+          },
+          "category": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes. Conventionally person|career|technical|infrastructure|project-memory|vibe|project."
+          },
+          "wing": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes. Conventionally projects|infrastructure|personal|career|vibe."
+          },
+          "room": {
+            "type": "string",
+            "description": "Free-text topic or project, max 64 bytes."
+          },
+          "hall": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes. Conventionally facts|events|decisions|discoveries|preferences."
+          },
+          "session": {
+            "type": "string"
+          },
+          "source_file": {
+            "type": "string"
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC3339 second-precision UTC original event time, e.g. an email's Date header. Omit when there's none — never backfilled."
+          }
+        }
+      },
+      "BatchCounts": {
+        "type": "object",
+        "properties": {
+          "stored": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "duplicates_returned": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "skipped_duplicates": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "failed": {
+            "type": "integer",
+            "format": "uint32"
+          }
+        }
+      },
+      "IngestChunkLine": {
+        "type": "object",
+        "description": "One progress line of the POST /ingest streamed NDJSON response body, emitted per processed chunk (default 256 items).",
+        "properties": {
+          "chunk": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "items_in_chunk": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/BatchCounts"
+          },
+          "dedup_against": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64"
+            },
+            "description": "Existing point IDs this chunk's items matched as duplicates."
+          },
+          "running": {
+            "$ref": "#/components/schemas/BatchCounts"
+          },
+          "error": {
+            "type": "string",
+            "description": "Present instead of items_in_chunk/counts/dedup_against when this chunk failed; the stream ends after this line."
+          }
+        }
+      },
+      "IngestDoneLine": {
+        "type": "object",
+        "description": "Final line of the POST /ingest streamed NDJSON response body.",
+        "required": [
+          "done",
+          "total",
+          "counts"
+        ],
+        "properties": {
+          "done": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/BatchCounts"
+          }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "description": "GET /stats body — palace_status over HTTP.",
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "wings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "halls": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "categories": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "version": {
+            "type": "string",
+            "description": "<cargo-version>+<git-sha8>[-dirty]"
+          },
+          "embedder": {
+            "type": "string",
+            "enum": [
+              "fastembed",
+              "ollama"
+            ]
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "version": {
+            "type": "string"
+          },
+          "qdrant": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down"
+            ],
+            "description": "Cached liveness flag, refreshed every 30s."
+          },
+          "embedder": {
+            "type": "string",
+            "enum": [
+              "fastembed",
+              "ollama"
+            ]
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "palazzo doesn't meter tokens; both counts are always 0. Present because OpenAI SDKs expect the field.",
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "uint32",
+            "enum": [
+              0
+            ]
+          },
+          "total_tokens": {
+            "type": "integer",
+            "format": "uint32",
+            "enum": [
+              0
+            ]
+          }
+        }
+      },
+      "EmbeddingsRequest": {
+        "type": "object",
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Echoed back verbatim; palazzo runs a single model. A -query suffix selects the query prefix when input_type is omitted."
+          },
+          "input": {
+            "description": "A single string, or an array of strings.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "input_type": {
+            "type": "string",
+            "enum": [
+              "query",
+              "document"
+            ],
+            "description": "Selects the nomic instruction prefix. Not part of the OpenAI spec; a no-op for callers that omit it. Default: document."
+          }
+        }
+      },
+      "EmbeddingData": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "enum": [
+              "embedding"
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "format": "uint32"
+          },
+          "embedding": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        }
+      },
+      "EmbeddingsResponse": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "enum": [
+              "list"
+            ]
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmbeddingData"
+            }
+          },
+          "model": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        }
+      },
+      "ModelsResponse": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "enum": [
+              "list"
+            ]
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "object": {
+                  "type": "string",
+                  "enum": [
+                    "model"
+                  ]
+                },
+                "owned_by": {
+                  "type": "string",
+                  "enum": [
+                    "palazzo"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "OpenAIError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "invalid_request_error"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "ImageEmbeddingsRequest": {
+        "type": "object",
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "input": {
+            "description": "One or more images: raw base64, or a data:image/...;base64,... URL. PNG, JPEG, WebP or GIF; max 8 MiB and 40 megapixels each; max 16 per request.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "StoreImageArgs": {
+        "type": "object",
+        "description": "One image memory, as accepted by POST /images (one NDJSON line) — same shape as the palace_store_image MCP tool.",
+        "required": [
+          "image",
+          "source",
+          "category",
+          "wing",
+          "room",
+          "hall"
+        ],
+        "properties": {
+          "image": {
+            "type": "string",
+            "description": "Raw base64 or a data:image/...;base64,... URL. PNG, JPEG, WebP or GIF; max 8 MiB and 40 megapixels."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the image lives (URL, path, document reference). palazzo keeps the vector and metadata, never the image bytes."
+          },
+          "category": {
+            "type": "string"
+          },
+          "wing": {
+            "type": "string"
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "caption": {
+            "type": "string"
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "StoreImageResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "sha256"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "duplicate_of": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Set when the exact same image bytes were already stored; id is then the existing point and nothing was written."
+          },
+          "sha256": {
+            "type": "string"
+          }
+        }
+      },
+      "ImagesBulkResult": {
+        "type": "object",
+        "description": "POST /images response — the image-collection sibling of the POST /ingest summary (not streamed: the whole NDJSON body is processed before responding).",
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "format": "uint32"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "result": {
+                  "$ref": "#/components/schemas/StoreImageResult"
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "stored": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "duplicates": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "failed": {
+                "type": "integer",
+                "format": "uint32"
+              }
+            }
+          }
+        }
+      },
+      "ProtectedResourceMetadata": {
+        "type": "object",
+        "description": "RFC 9728 discovery document.",
+        "properties": {
+          "resource": {
+            "type": "string",
+            "format": "uri"
+          },
+          "authorization_servers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            }
+          }
+        }
+      },
+      "AuthorizationServerMetadata": {
+        "type": "object",
+        "description": "RFC 8414 discovery document.",
+        "properties": {
+          "issuer": {
+            "type": "string",
+            "format": "uri"
+          },
+          "authorization_endpoint": {
+            "type": "string",
+            "format": "uri"
+          },
+          "token_endpoint": {
+            "type": "string",
+            "format": "uri"
+          },
+          "registration_endpoint": {
+            "type": "string",
+            "format": "uri"
+          },
+          "response_types_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grant_types_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "code_challenge_methods_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token_endpoint_auth_methods_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "scopes_supported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ClientRegistrationRequest": {
+        "type": "object",
+        "description": "RFC 7591 Dynamic Client Registration request. palazzo is its own AS and every client is a public PKCE client, so any body (including none) is accepted.",
+        "properties": {
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            }
+          }
+        }
+      },
+      "ClientRegistrationResponse": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            }
+          },
+          "token_endpoint_auth_method": {
+            "type": "string",
+            "enum": [
+              "none"
+            ]
+          },
+          "grant_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "response_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TokenResponse": {
+        "type": "object",
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string",
+            "enum": [
+              "Bearer"
+            ]
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Seconds (PALAZZO_ACCESS_TTL_SECS, default ~1h)."
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "palace"
+            ]
+          }
+        }
+      },
+      "OAuthError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "e.g. invalid_grant, unsupported_grant_type."
+          },
+          "error_description": {
+            "type": "string"
+          }
+        }
+      },
+      "DocIn": {
+        "type": "object",
+        "description": "Body of PUT /docs/{external_id}. Unknown fields are rejected. wing is not settable here — it is fixed by the service token.",
+        "required": [
+          "text",
+          "room",
+          "hall",
+          "category"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Max 32768 bytes."
+          },
+          "room": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes."
+          },
+          "hall": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes."
+          },
+          "category": {
+            "type": "string",
+            "description": "Free-text, max 64 bytes."
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "String->string metadata. Keys max 64 bytes; whole map max 2048 bytes as JSON."
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Must be after valid_from when both are set."
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DocStatus": {
+        "type": "string",
+        "enum": [
+          "created",
+          "unchanged",
+          "updated",
+          "replaced"
+        ]
+      },
+      "DocResult": {
+        "type": "object",
+        "description": "Response of PUT /docs/{external_id} and each item of POST /docs/batch.",
+        "required": [
+          "external_id",
+          "id",
+          "status"
+        ],
+        "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DocStatus"
+          },
+          "replaced_id": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Present when status is replaced — the point this one superseded."
+          }
+        }
+      },
+      "DocPoint": {
+        "type": "object",
+        "description": "Response of GET /docs/{external_id} — the current point's id plus its payload fields (same keys as a Memory, minus score).",
+        "required": [
+          "id",
+          "text",
+          "category",
+          "wing",
+          "room",
+          "hall",
+          "timestamp"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "text": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "wing": {
+            "type": "string"
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "author": {
+            "type": "string"
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64"
+            }
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DocsError": {
+        "type": "object",
+        "description": "Error shape for every non-2xx /docs and /admin/service-tokens response.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "e.g. bad_request, unauthorized, forbidden, not_found, not_enabled, internal."
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "DocDeleteResult": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "deleted_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64"
+            }
+          }
+        }
+      },
+      "DocsBatchItemIn": {
+        "type": "object",
+        "required": [
+          "external_id",
+          "text",
+          "room",
+          "hall",
+          "category"
+        ],
+        "properties": {
+          "external_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "room": {
+            "type": "string"
+          },
+          "hall": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "event_time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DocsBatchBody": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocsBatchItemIn"
+            },
+            "description": "Up to 256 items, applied sequentially; a key repeated in one batch ends with its last item."
+          }
+        }
+      },
+      "DocsBatchResult": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A DocResult with index/ok added on success, or {index, ok:false, external_id, error} on failure (error is the DocsError.error object).",
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "format": "uint32"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "external_id": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "integer",
+                  "format": "uint64"
+                },
+                "status": {
+                  "$ref": "#/components/schemas/DocStatus"
+                },
+                "replaced_id": {
+                  "type": "integer",
+                  "format": "uint64"
+                },
+                "error": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "unchanged": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "updated": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "replaced": {
+                "type": "integer",
+                "format": "uint32"
+              },
+              "failed": {
+                "type": "integer",
+                "format": "uint32"
+              }
+            }
+          }
+        }
+      },
+      "DocsBatchDeleteBody": {
+        "type": "object",
+        "required": [
+          "external_ids"
+        ],
+        "properties": {
+          "external_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to 256 keys."
+          },
+          "reason": {
+            "type": "string",
+            "description": "WAL-logged. Default: \"deleted via /docs by service <name>\"."
+          }
+        }
+      },
+      "DocsBatchDeleteResult": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "external_id": {
+                  "type": "string"
+                },
+                "ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "uint64"
+                  }
+                }
+              }
+            }
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DocsSearchBody": {
+        "type": "object",
+        "required": [
+          "query",
+          "scope"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Max 4096 bytes."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Mandatory, 1-1000 entries. Each is \"<room>:<hall>\" or \"<room>:*\" (any hall of that room). Search is confined to the token's own wing regardless of scope."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "uint32",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 20
+          },
+          "category": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional any-of category filter."
+          }
+        }
+      },
+      "RevokeBody": {
+        "type": "object",
+        "required": [
+          "jti"
+        ],
+        "properties": {
+          "jti": {
+            "type": "string"
+          }
+        }
+      },
+      "RevokeResponse": {
+        "type": "object",
+        "properties": {
+          "revoked": {
+            "type": "string"
+          }
+        }
+      },
+      "RevokedListResponse": {
+        "type": "object",
+        "properties": {
+          "revoked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProblemDetails": {
+        "description": "RFC 9457 Problem Details. Shape of every REST error EXCEPT the documented exceptions: OAuth 2.1 endpoints (RFC 6749/7591 shapes), /v1/embeddings + /v1/models (OpenAI {\"error\":{\"message\",\"type\"}} shape), /docs + /admin/service-tokens (legacy {\"error\":{\"code\",\"message\"}} shape, kept for an existing consumer), and /mcp's JSON-RPC envelope.",
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "A stable, informational URI for this error code. Never dereferenced.",
+            "example": "https://palazzo/errors/bad_request"
+          },
+          "title": {
+            "type": "string",
+            "description": "The HTTP status's canonical reason phrase."
+          },
+          "status": {
+            "type": "integer",
+            "description": "The HTTP status code, repeated in the body."
+          },
+          "detail": {
+            "type": "string",
+            "description": "User-facing message. Never a stack trace, a Rust type name, a Qdrant URL, or any other internal detail — a 5xx carries a generic detail (e.g. \"internal error\"); the real cause is logged server-side."
+          },
+          "code": {
+            "type": "string",
+            "description": "Extension member: the short machine code also embedded in `type` (bad_request, unauthorized, forbidden, not_enabled, internal, qdrant_unavailable, embedder_error, ...)."
+          }
+        }
+      }
+    }
+  }
+}

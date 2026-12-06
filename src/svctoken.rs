@@ -257,7 +257,9 @@ pub struct Verifier {
     keys: Vec<Vec<u8>>,
     audience: String,
     revoked_path: PathBuf,
-    revoked: Mutex<Revoked>,
+    /// Shared by every verifier derived with `for_audience`, so a revocation
+    /// through `/admin/service-tokens/revoke` takes effect on all of them at once.
+    revoked: std::sync::Arc<Mutex<Revoked>>,
 }
 
 pub enum Verdict {
@@ -273,11 +275,21 @@ impl Verifier {
             keys,
             audience: audience.into(),
             revoked_path,
-            revoked: Mutex::new(Revoked {
+            revoked: std::sync::Arc::new(Mutex::new(Revoked {
                 checked: None,
                 mtime: None,
                 jtis: HashSet::new(),
-            }),
+            })),
+        }
+    }
+
+    /// Same keys and revocation state, another audience (an extra collection).
+    pub fn for_audience(&self, audience: impl Into<String>) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            audience: audience.into(),
+            revoked_path: self.revoked_path.clone(),
+            revoked: self.revoked.clone(),
         }
     }
 
@@ -513,6 +525,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only scratch file under the OS temp dir
         let p = std::env::temp_dir().join(format!("palazzo-revoked-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
@@ -524,6 +537,26 @@ mod tests {
             "collection-a",
             tmp(tag),
         )
+    }
+
+    #[test]
+    fn for_audience_shares_revocation_instantly() {
+        let k = SigningKey::generate();
+        let base = verifier(&k, "shared");
+        let arch = base.for_audience("arch");
+        let (tok, c) = k
+            .mint_service("r", "personal", "ro", Some("arch"), Some(1))
+            .unwrap();
+        assert!(matches!(arch.check_service(&tok), Verdict::Valid(_)));
+        assert!(
+            matches!(base.check_service(&tok), Verdict::Invalid),
+            "wrong aud on base"
+        );
+        base.revoke(&c.jti).unwrap();
+        assert!(
+            matches!(arch.check_service(&tok), Verdict::Invalid),
+            "revoked at once"
+        );
     }
 
     #[test]

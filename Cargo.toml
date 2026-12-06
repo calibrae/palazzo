@@ -1,6 +1,6 @@
 [package]
 name = "palazzo"
-version = "0.15.0"
+version = "0.22.1"
 edition = "2024"
 description = "Self-contained Rust MCP memory palace — Qdrant + local fastembed, typed wing/room/hall schema, temporal supersede, token-savings analytics."
 repository = "https://github.com/calibrae/palazzo"
@@ -28,9 +28,30 @@ axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots", "http2"] }
+# GET /find's `keywords` param: fold repeated `keywords=a&keywords=b` into one
+# comma-joined pair (percent-encoding) and deserialize the query string by
+# hand (serde_urlencoded) so a struct field can accept that merged form —
+# axum's own Query extractor errors on a duplicate struct field. Both are
+# already in the dependency tree transitively (axum → serde_urlencoded →
+# form_urlencoded / percent-encoding); this just names them directly.
+percent-encoding = "2"
+serde_urlencoded = "0.7"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# OTLP trace export (O02) — opt-in at runtime via OTEL_EXPORTER_OTLP_ENDPOINT,
+# always compiled (same pattern as PALAZZO_AUTH in auth.rs). HTTP/protobuf transport
+# only (no grpc-tonic) so we never pull tonic. The *blocking* reqwest client is
+# intentional, not an oversight: opentelemetry_sdk's default BatchSpanProcessor runs
+# its exports on a dedicated OS thread via `futures_executor::block_on`, outside any
+# tokio runtime — an async reqwest client there would need the separate rt-tokio
+# async-runtime processor variant and extra wiring. reqwest-blocking-client is the
+# upstream-intended pairing for the dedicated-thread processor and keeps this simple.
+# rustls explicitly on both reqwest edges; never native-tls/openssl.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 schemars = "1.1"
 fastembed = { version = "5", optional = true, default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls", "image-models"] }
 # Header-only checks (format allowlist, pixel cap) before fastembed decodes an
@@ -55,6 +76,9 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 [dev-dependencies]
 # BMP encoder only for the vision format-allowlist test (a non-allowed format).
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+# Drives the traceparent middleware (src/trace.rs) through a real axum Router
+# in tests — the standard way to exercise a tower middleware end to end.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 lto = "thin"

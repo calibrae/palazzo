@@ -35,15 +35,15 @@ const MAX_DELETE_IDS: usize = 100;
 /// Images per `POST /images` request — same cap as `/v1/image-embeddings`.
 pub const MAX_IMAGES_PER_REQUEST: usize = vision::MAX_IMAGES;
 
-pub const IMAGE_INDEXES: [(&str, &str); 8] = [
-    ("wing", "keyword"),
-    ("category", "keyword"),
-    ("room", "keyword"),
-    ("hall", "keyword"),
-    ("author", "keyword"),
-    ("sha256", "keyword"),
-    ("timestamp", "datetime"),
-    ("event_time", "datetime"),
+pub const IMAGE_INDEXES: [(&str, crate::qdrant::IndexKind); 8] = [
+    ("wing", crate::qdrant::IndexKind::Keyword),
+    ("category", crate::qdrant::IndexKind::Keyword),
+    ("room", crate::qdrant::IndexKind::Keyword),
+    ("hall", crate::qdrant::IndexKind::Keyword),
+    ("author", crate::qdrant::IndexKind::Keyword),
+    ("sha256", crate::qdrant::IndexKind::Keyword),
+    ("timestamp", crate::qdrant::IndexKind::Datetime),
+    ("event_time", crate::qdrant::IndexKind::Datetime),
 ];
 
 /// `PALAZZO_IMAGE_COLLECTION`, else `<COLLECTION>-images`.
@@ -247,10 +247,12 @@ impl ImagePalace {
             room: args.room.map(|r| r.trim().to_string()),
             hall: args.hall.map(|h| h.trim().to_string()),
             author: args.author.map(|a| a.trim().to_lowercase()),
+            version: None,
             since: args.since,
             until: args.until,
             exclude_superseded_before: None,
             time_field: time_field.to_string(),
+            ..FindFilter::default()
         };
         let limit = args.limit.unwrap_or(5).clamp(1, 20);
         let vector = self
@@ -373,6 +375,7 @@ mod tests {
     }
 
     fn temp_wal(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only scratch file under the OS temp dir
         let p = std::env::temp_dir().join(format!(
             "palazzo-images-test-wal-{tag}-{}.jsonl",
             std::process::id()

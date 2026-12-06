@@ -508,13 +508,14 @@ impl DocsState {
         doc: &Doc,
         supersedes: Option<Vec<u64>>,
     ) -> Payload {
+        let now = now_rfc3339();
         Payload {
             category: doc.category.clone(),
             wing: svc.wing.clone(),
             room: doc.room.clone(),
             hall: doc.hall.clone(),
             text: doc.text.clone(),
-            timestamp: now_rfc3339(),
+            timestamp: now.clone(),
             event_time: doc.event_time.clone(),
             session: None,
             source_file: None,
@@ -526,6 +527,8 @@ impl DocsState {
             superseded_reason: None,
             external_id: Some(external_id.to_string()),
             meta: doc.meta.clone(),
+            created_at: Some(now.clone()),
+            updated_at: Some(now),
         }
     }
 
@@ -543,7 +546,10 @@ impl DocsState {
         self.qdrant
             .set_payload(
                 old,
-                json!({ "valid_until": now_rfc3339(), "superseded_by": new, "superseded_reason": reason }),
+                {
+                    let now = now_rfc3339();
+                    json!({ "valid_until": now, "updated_at": now, "superseded_by": new, "superseded_reason": reason })
+                },
             )
             .await
             .map_err(ApiError::internal)
@@ -578,7 +584,9 @@ impl DocsState {
                         replaced_id: None,
                     }
                 } else {
-                    let payload = Self::payload(svc, external_id, &doc, cur.supersedes.clone());
+                    let mut payload = Self::payload(svc, external_id, &doc, cur.supersedes.clone());
+                    // Same point, new metadata: creation time is the original one.
+                    payload.created_at = cur.created_at.clone().or(Some(cur.timestamp.clone()));
                     self.wal.log(
                         "docs_update",
                         &json!({"id": cur_id, "wing": svc.wing, "external_id": external_id, "service": svc.name}),
@@ -959,13 +967,27 @@ async fn admin_revoked(
 pub fn router(state: DocsState) -> axum::Router {
     use axum::routing::{post, put};
     axum::Router::new()
+        // `/v1/...` is the documented path; the unprefixed ones are aliases
+        // kept for one version (Deprecation header added in src/v1.rs).
+        .route("/v1/docs/batch", post(batch))
         .route("/docs/batch", post(batch))
+        .route("/v1/docs/delete", post(batch_delete))
         .route("/docs/delete", post(batch_delete))
+        .route("/v1/docs/search", post(search))
         .route("/docs/search", post(search))
+        .route("/v1/admin/service-tokens/revoke", post(admin_revoke))
         .route("/admin/service-tokens/revoke", post(admin_revoke))
+        .route(
+            "/v1/admin/service-tokens/revoked",
+            axum::routing::get(admin_revoked),
+        )
         .route(
             "/admin/service-tokens/revoked",
             axum::routing::get(admin_revoked),
+        )
+        .route(
+            "/v1/docs/{external_id}",
+            put(put_doc).get(get_doc).delete(delete_doc),
         )
         .route(
             "/docs/{external_id}",
@@ -1003,6 +1025,7 @@ mod tests {
         let keys = key
             .map(|k| crate::svctoken::parse_pubkeys(&k.public_b64()).unwrap())
             .unwrap_or_default();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only scratch file under the OS temp dir
         let revoked = std::env::temp_dir().join(format!(
             "palazzo-docs-revoked-{}-{}",
             std::process::id(),
@@ -1012,6 +1035,7 @@ mod tests {
     }
 
     fn temp_wal(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only scratch file under the OS temp dir
         let p = std::env::temp_dir().join(format!(
             "palazzo-docs-wal-{tag}-{}.jsonl",
             std::process::id()

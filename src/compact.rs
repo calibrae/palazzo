@@ -187,13 +187,25 @@ pub fn compact_hit(m: &Memory, query: &str, now: &str) -> Value {
     v
 }
 
-/// The compact `palace_find` body: `{"hits": [...], "dropped": n?}`.
-pub fn compact_find(hits: &[Memory], query: &str, dropped: usize) -> Value {
+/// The compact `palace_find` body: `{"hits": [...], "dropped": n?, "excluded": {..}?}`.
+/// `excluded` (compact-only — full format stays a bare array) maps
+/// "<field>:<value>" to how many excluded-scope hits that value's exclusion
+/// removed from the top-`limit` — see `Palace::excluded_counts` in `mcp.rs`.
+/// Omitted when the call set no `exclude_*` filter.
+pub fn compact_find(
+    hits: &[Memory],
+    query: &str,
+    dropped: usize,
+    excluded: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Value {
     let now = crate::util::now_rfc3339();
     let mut v =
         json!({ "hits": hits.iter().map(|m| compact_hit(m, query, &now)).collect::<Vec<_>>() });
     if dropped > 0 {
         v["dropped"] = dropped.into();
+    }
+    if let Some(excluded) = excluded {
+        v["excluded"] = json!(excluded);
     }
     v
 }
@@ -264,9 +276,15 @@ mod tests {
             json!({"id": 7, "score": 0.73, "room": "r", "hall": "h", "date": "2026-11-24",
                    "superseded": true, "text": "short"})
         );
-        let body = compact_find(&[m], "q", 2);
+        let body = compact_find(&[m], "q", 2, None);
         assert_eq!(body["dropped"], 2);
         assert_eq!(body["hits"].as_array().unwrap().len(), 1);
+        assert!(body.get("excluded").is_none());
+
+        let excluded = std::collections::BTreeMap::from([("wing:support".to_string(), 7u64)]);
+        let body = compact_find(&[], "q", 0, Some(&excluded));
+        assert_eq!(body["excluded"], json!({"wing:support": 7}));
+        assert!(body.get("dropped").is_none());
     }
 
     #[test]

@@ -25,7 +25,7 @@ DEFAULT_QUERIES = [
     "mista Qdrant localhost",
     "grytti deploy staging production",
     "Marianne HASS entity safety rules",
-    "Cali personality ship fast no fluff",
+    "owner personality ship fast no fluff",
     "WireGuard GRE tunnel edge",
     "DNS rebinding protection rmcp allowed hosts",
     "recency half life temporal filtering",

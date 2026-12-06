@@ -7,14 +7,95 @@ lives in the git log.
 
 ## Unreleased
 
-- Compact search output (`PALAZZO_COMPACT=1`, or `format=compact` per call on `palace_find` and `GET /find`). Each hit is `{id, score (2 dp), room, hall, date, text}` plus flags, and `text` is a ~400-character snippet centred on the query (`truncated: true`; `palace_recall` returns the whole memory). Under the same setting, write tools stop echoing the stored text back. Benchmarked on a copy of the homelab palace (20 queries): a 5-hit find drops from 8.7 KB to 2.4 KB (−73%) with the same hits, and the snippet keeps 92% of the query terms that appear in each memory. `palace_store` responses drop from 1.7 KB to 136 B. Off by default: NXP instances keep today's shapes.
-- `min_score` (and instance default `PALAZZO_FIND_MIN_SCORE`) drops hits below a raw cosine score, judged before any recency decay; compact output reports how many as `dropped`.
+## v0.22.1 — 2026-12-06
 
-- New `palace_browse` tool lists memories by filter only, newest first (or oldest), with 300-character previews. Agents can catch up on a room without inventing a query, and semantic ranking no longer buries the latest events.
-- `palace_find` gains opt-in `widen_on_miss`: when a wing/room/hall/category filter gives nothing better than 0.5 cosine, it also searches without those filters and appends hits marked `outside_filter: true`. The instance default comes from `PALAZZO_FIND_WIDEN` (off), the threshold from `PALAZZO_FIND_WIDEN_MIN_SCORE`.
+Highlights: `/export` requires a token whenever auth is on (`email`, `oidc`); load-test plan for SC05/SC06. No tool contract change; nothing changes for instances running with `PALAZZO_AUTH=off`.
+
+- Security: `GET /export` (and `/v1/export`) now requires a token in `PALAZZO_AUTH=email` and `oidc` modes, like `/find` and `/stats`. It streamed the whole collection to anyone. `off` mode is unchanged; a script that pulls exports from an authenticated instance must now send its bearer.
+
+## v0.22.0 — 2026-12-05
+
+Highlights: REST routes under `/v1` (Blueprint PL10); the unprefixed paths keep working as deprecated aliases (`Deprecation` + `Link` headers) for one version. No tool contract change, no client change required.
+
+### Features
+- REST routes now live under `/v1` (Blueprint PL10): `/v1/find`, `/v1/stats`, `/v1/export`, `/v1/ingest`, `/v1/images`, `/v1/openapi.json`, `/v1/docs/*`, `/v1/admin/service-tokens/*`, and `/<name>/v1/find|stats` for extra collections. Same handlers and gates. The old unprefixed paths keep working for one version and answer with `Deprecation: true` and `Link: <...>; rel="successor-version"` (no `Sunset` date yet). `/mcp`, `/health*`, `/metrics`, `/whoami` and the OAuth routes are not versioned. OpenAPI documents the `/v1` paths and marks the old ones `deprecated`.
+
+## v0.21.0 — 2026-12-04
+
+Highlights: per-call include-any / exclude filters with `excluded` counts. **Tool contracts changed: palace_find, palace_browse** (new optional list filters): clients that pin tool digests must re-run discovery.
+
+### Features
+- Feat: per-call include-any / exclude filters on `palace_find` (and `palace_browse`): `wing_any`/`category_any`/`room_any`/`hall_any` (up to 16 values each, OR'd via Qdrant `match: {any: [...]}`, AND'd with the singular filter when both are given) steer a search TOWARD a scope; `exclude_wing`/`exclude_category`/`exclude_room`/`exclude_hall` (same shape, `must_not`) steer it AWAY from one — no more choosing between a static exclusion and no targeting at all. Excludes are an explicit wish: `widen_on_miss`'s unfiltered re-search still honors them (only the includes are dropped). Compact-format responses gain `excluded`: `{"<field>:<value>": n}` reporting how many hits each exclude_* value actually removed from the top-`limit`, computed with exactly one extra Qdrant query restricted to the excluded scope (full format is unaffected — still a bare array, no new field). `GET /find` (and `/{extra}/find`) accept the same eight params as repeated query params or one comma-separated value, same convention as `keywords`. Tool contracts changed: palace_find, palace_browse.
+
+## v0.20.0 — 2026-12-04
+
+Highlights: hybrid keyword + vector search; tool-contract snapshot. **Tool contracts changed: palace_find** (new optional args `keywords`, `hybrid`, `version`): clients that pin tool digests must re-run discovery.
+
+### Features
+- Feat: hybrid keyword + vector search on `palace_find` / `GET /find` (opt-in). An explicit `keywords` list (max 8, trimmed, ≤64 bytes each), or `hybrid=true`/`PALAZZO_HYBRID_AUTO=1` to auto-extract from the query (digit/`_`-bearing tokens, ALL-CAPS tokens of 4+ letters, "quoted phrases"), fuses a plain vector search with a full-text-indexed keyword search via Qdrant's RRF — so a query quoting an exact error code, batch name, or table (`ORA-01438`, `BZARC001`, `INDI_INDIVI`) reliably surfaces the point that literally contains it, instead of losing to looser cosine matches. Auto-extraction only runs hybrid if it actually found a keyword, so an ordinary query costs nothing extra. New full-text payload index on `text` (word tokenizer, lowercased, 2–40 char tokens), created on the main collection and every `PALAZZO_EXTRA_COLLECTIONS` sibling. `GET /find` accepts `keywords` as repeated params (`keywords=a&keywords=b`) or one comma-separated value, plus `hybrid=true`. Once hybrid actually runs, `score` on returned hits is Qdrant's rank-based RRF fusion score, not cosine — `min_score` and `widen_on_miss`'s cosine-miss check are skipped in that case (widen_on_miss still widens on a genuinely empty result). Tool contracts changed: palace_find.
+- Feat: `version` filter on `palace_find` / `GET /find` — exact match on payload `meta.version` (the `/docs` service API's metadata map), with a new keyword index on `meta.version`. Applied in both hybrid prefetches alongside the other filters.
+- Tool-contract snapshot (`docs/tool-contracts.json`, sha256 per MCP tool definition) with a test that fails when a tool's description or schema changes. Clients that pin tool digests (e.g. agent platforms) refuse a changed tool until discovery is re-run, so every contract change must now be deliberate and listed in the release notes as "Tool contracts changed: …".
+
+## v0.19.1 — 2026-12-04
+
+### Changes
+- MCP over HTTP is stateless by default: no session id is issued, and a session id left over from before a restart is ignored instead of answering 404 "Session not found". Redeploys no longer break MCP conversations, and any replica can serve any request (Blueprint SC01/SC02). Checked with a raw 2025-06-18 client and with Claude Code. `PALAZZO_LEGACY_SESSION_MODE=true` restores in-memory sessions.
+
+## v0.19.0 — 2026-12-04
+
+### Features
+- Feat: `palace_retag` — re-file memories (change wing/room/hall/category) by filter, payload only, no re-embedding. Applies to current AND superseded points so a correction's history moves with it; reversible via the WAL, which logs the previous wing/room/hall/category of every point before each batch write. `dry_run` is a required field (no default) — `true` returns `{matched, sample, would_set}` without writing. Capped at `limit` (default 10,000, max 50,000) matching points per call. Removed from read-only sibling collections like the other write tools.
+
+## v0.18.0 — 2026-12-04
+
+Highlights: `PALAZZO_AUTH=oidc`, palazzo as an OIDC resource server (Blueprint PL21/PL34, SE22).
+
+### Features
+### Features
+- Feat: `PALAZZO_AUTH=oidc` — a third auth mode alongside `off`/`email`: palazzo validates JWT access tokens from an external OIDC provider (Keycloak, Entra, etc.) itself, server-side, against the issuer's JWKS (fetched at startup, cached by `kid`, refreshed hourly and on unknown `kid`). No palazzo-hosted login, no palazzo-minted tokens — `/mcp`, `/ingest`, `/find`, `/stats`, `/openapi.json`, `/images` require a valid bearer JWT (`iss`/`aud`/`exp`/`nbf`/`iat` checked, RS256/RS384/RS512/PS256/ES256/ES384 only — `none` and HS* are refused), and `GET /.well-known/oauth-protected-resource` points MCP clients at the configured issuer.
+
+## v0.17.1 — 2026-12-04
+
+### Fixes
+- Fix: a malformed or missing query parameter on `GET /find` (and `/<extra>/find`) or `GET /export` now answers `application/problem+json` too; axum's extractor had answered it in plain text before the handler ran.
+
+## v0.17.0 — 2026-12-03
+
+Highlights: the rest of the palazzo-side Blueprint work for NXP: RFC 9457 errors, JSON logs and W3C trace context (optional OTLP export), load and endurance scenarios, and a blocking SAST gate, SBOM and CalVer release tags in CI.
+
+### Changes
+- REST errors are RFC 9457 Problem Details (`application/problem+json`, `{"type","title","status","detail","code"}`) across `/find`, `/stats`, `/export`, `/ingest` (pre-stream only), `/openapi.json`, `/images`, `/v1/image-embeddings`, the `require_auth` 401 (keeps `WWW-Authenticate`), and extras (`extra.rs`'s `deny`); 5xx bodies now carry a generic detail with the real cause logged via `tracing::error!`, instead of an anyhow chain (which could leak a Qdrant URL or a Rust type name) landing straight in the response. Every bare `application/json` and `application/problem+json` response also gets `; charset=utf-8` router-wide. OAuth endpoints, `/v1/embeddings`+`/v1/models` (OpenAI shape), `/docs`+`/admin/service-tokens` (legacy shape, used by an existing client), `/mcp`'s JSON-RPC envelope, and the NDJSON/SSE streams are unchanged by design — see README for the full exceptions list.
+  Note for API clients: error *bodies* on these routes change from plain text to `application/problem+json`; status codes are unchanged, and the `/docs`, `/v1/embeddings`, OAuth and `/mcp` error shapes are untouched.
+
+### Features
+- `PALAZZO_LOG_FORMAT=json` emits JSON log lines (on stdout in `serve` mode, stderr everywhere else, including stdio MCP which never touches stdout); every HTTP response carries a W3C `traceparent` header (echoed or generated, recorded on the request's tracing span, propagated to outbound Qdrant calls) with `preferred_username` added once auth resolves an identity; and `OTEL_EXPORTER_OTLP_ENDPOINT` opts into OpenTelemetry trace export over OTLP/HTTP with a trace id matching the `traceparent` header.
+- `/metrics` exports `process_resident_memory_bytes` (Linux), so a 24 h endurance run can chart memory without cluster access.
+- `loadtest/` adds a k6 scenario (`palazzo.js`) plus a report template for Blueprint SC05 (2x nominal load) and SC06 (24h endurance): a realistic MCP+REST agent mix (search/browse-stats/writes), ramp/hold profiles per scenario, and a documented cleanup procedure for the writes it leaves behind. No runtime code changed.
+- CI (GitLab): blocking Semgrep SAST gate on the Rust code plus GitLab SAST report, CycloneDX SBOM archived with every pipeline, CalVer image tags (`palazzo-AAAA.MM.N`) on release tags, and deploys only from `main` (branch and tag pipelines never roll an environment).
+
+## v0.16.0 — 2026-12-03
+
+Highlights: Blueprint fixes for NXP (OpenAPI spec, readiness probe, created/updated timestamps, audit log without personal data, per-instance tool switch), token-gated extra collections, and much smaller search output for agents.
+
+### Features
+- Every HTTP route is documented in an OpenAPI 3.1 spec served at `GET /openapi.json` (also committed at `docs/openapi.json`): schemas, auth per route, opt-in routes. A test reads the router source and fails when the spec and the routes drift apart.
+- `GET /health/live` (process up, never checks dependencies) and `GET /health/ready` (503 while Qdrant is unreachable), so orchestrators stop routing to a pod that can't search, without restarting it. `GET /health` is unchanged.
+- Every point carries `created_at` and `updated_at` (RFC 3339 UTC): set on creation, `updated_at` moves on supersede and on `/docs` metadata updates. `palazzo backfill-timestamps` fills them on existing points from `timestamp`/`valid_until`, payload only, no re-embedding.
+- `PALAZZO_WAL_REDACT=1` keeps personal data out of the WAL audit log: memory text, previews, queries, captions and meta values are written as a SHA-256 hash and a length, while who, what, ids, when and why stay readable.
+- `PALAZZO_DISABLED_TOOLS` removes MCP tools from an instance, e.g. the hard-delete tools, so no MCP client can wipe data there.
+- Extra collections (`PALAZZO_EXTRA_COLLECTIONS="archive=archive-messages:ro"`): one process serves more collections under `/<name>/mcp`, `/<name>/find` and `/<name>/stats`, sharing the loaded model. Each extra requires a service token bound to exactly that collection (`aud`), whatever `PALAZZO_AUTH` says, and fails closed (not mounted) without a trusted key or with a missing collection. `:ro` removes the write tools. Revocation is shared with `/docs` and immediate.
+- Compact search output (`PALAZZO_COMPACT=1`, or `format=compact` per call on `palace_find` and `GET /find`): each hit is `{id, score, room, hall, date, text}` plus flags, with `text` a ~400-character snippet centred on the query. Write tools stop echoing the stored text back. Benchmark: a 5-hit find drops from 8.7 KB to 2.4 KB (−73%) with the same hits. Off by default.
+- `min_score` (instance default `PALAZZO_FIND_MIN_SCORE`) drops hits below a raw cosine score, judged before any recency decay; compact output reports how many as `dropped`.
+- New `palace_browse` tool: memories by filter only, newest first, with 300-character previews.
+- `palace_find` gains opt-in `widen_on_miss` (instance default `PALAZZO_FIND_WIDEN`): a weak filtered search also returns unfiltered hits marked `outside_filter: true`.
 - `palace_taxonomy` gains `with_last_write`: each room's newest write date.
+- Opt-in `PALAZZO_HNSW_EF` raises Qdrant's search beam width for palaces with large clusters of near-identical points; `palazzo probe-find` measures search recall against exact search. The recency re-rank draws from a 10× pool (max 200).
 
-- Opt-in `PALAZZO_HNSW_EF` raises Qdrant's search beam width. Unfiltered finds could miss the best match (0.743 cosine) behind a dense cluster of 255k short SMS: recall was 13/20 at the default and 20/20 at `2048` (~0.2 s). `recency_half_life_days` then re-ranked a pool made only of SMS down to ~0.0004 scores; it now draws from a 10× pool (max 200) instead of 4× (max 80). New `palazzo probe-find` measures search recall against exact search.
+### Changes
+- Server instructions and docs use neutral wording (no personal nickname in user-facing text).
+
+### Security
+- Bump pin-project-lite 0.2.19 (0.2.17 was yanked; the CI audit gate denies yanked crates).
 
 ## v0.15.0 — 2026-11-23
 
@@ -86,7 +167,7 @@ All new features are opt-in: an instance that doesn't enable them behaves as bef
 
 ### Security
 
-- **security: bump `cookie` 0.18.1 → 0.18.3 (RUSTSEC-2026-0594, private-cookie nonces can repeat after fork) and `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested `blob:` URLs)**.
+- **security: bump `cookie` 0.18.1 → 0.18.3 (RUSTSEC-2026-0594, private-cookie nonces can repeat after fork) and `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592, stack overflow in `Url::origin` on nested `blob:` URLs)**.
 - **security: bump `rmcp` 3.1.2 → 3.11.0** (RUSTSEC-2026-0461: unbounded tool-schema cache in the Streamable HTTP server transport; also -0457 and -0462 in client code we don't use) **and `quinn-udp` 0.5.14 → 0.5.16** (RUSTSEC-2026-0538). Behaviour changes from rmcp: methods the server doesn't advertise (e.g. `resources/list`) return -32601. Checked: stdio smoke test, plus HTTP on protocols 2025-06-18 and 2025-11-25 and stale-session-after-restart (404, then re-initialize).
 - **security: bump `tokio` 1.52.1 → 1.54.1** (RUSTSEC-2026-0386: `AsyncFd::new` and related constructors violate I/O safety). CI runs `cargo audit --deny warnings`, so this was blocking the pipeline.
 - **security: bump `quinn-proto` 0.11.15 → 0.11.19 and `rustls` 0.23.45 → 0.23.46** (RUSTSEC-2026-0338..0342, -0346..0349: QUIC frame-handling panics/memory exhaustion; rustls secret-leaking `Debug`, ECH data leak, pre-auth Brotli allocation, key-exchange downgrade).

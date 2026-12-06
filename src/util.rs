@@ -1,9 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn now_rfc3339() -> String {
-    let secs = SystemTime::now()
+pub fn now_rfc3339 -> String {
+    let secs = SystemTime::now
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs)
         .unwrap_or(0);
     format_rfc3339(secs)
 }
@@ -32,8 +32,8 @@ pub fn format_rfc3339(mut secs: u64) -> String {
 /// shape palazzo itself produces (second-precision, Z-suffixed). Returns `None`
 /// on shape mismatch or out-of-range fields.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() != 20
+    let b = s.as_bytes;
+    if b.len != 20
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
@@ -44,7 +44,7 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
         return None;
     }
     fn num(slice: &[u8]) -> Option<i64> {
-        std::str::from_utf8(slice).ok()?.parse().ok()
+        std::str::from_utf8(slice).ok?.parse.ok
     }
     let y = num(&b[0..4])?;
     let m = num(&b[5..7])? as u32;
@@ -79,44 +79,64 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+/// Resident set size of this process in bytes, from the `VmRSS` line of
+/// `/proc/self/status` (Linux; `None` elsewhere). Exported on `/metrics` as
+/// `process_resident_memory_bytes` for endurance tests (SC06).
+pub fn process_rss_bytes -> Option<u64> {
+    parse_vmrss_bytes(&std::fs::read_to_string("/proc/self/status").ok?)
+}
+
+fn parse_vmrss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines.find(|l| l.starts_with("VmRSS:"))?;
+    let kb: u64 = line.split_whitespace.nth(1)?.parse.ok?;
+    Some(kb * 1024)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vmrss_parses_kb_to_bytes {
+        let status = "Name:\tpalazzo\nVmRSS:\t  123456 kB\nThreads:\t8\n";
+        assert_eq!(super::parse_vmrss_bytes(status), Some(123_456 * 1024));
+        assert_eq!(super::parse_vmrss_bytes("Name:\tx\n"), None);
+    }
+
     use super::{format_rfc3339, parse_rfc3339};
 
     #[test]
-    fn epoch_formats() {
+    fn epoch_formats {
         assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
     }
 
     #[test]
-    fn known_date() {
+    fn known_date {
         // 2026-04-20T08:37:19Z → 1776674239
         assert_eq!(format_rfc3339(1_776_674_239), "2026-04-20T08:37:19Z");
     }
 
     #[test]
-    fn leap_day() {
+    fn leap_day {
         // 2024-02-29T12:34:56Z → 1709210096
         assert_eq!(format_rfc3339(1_709_210_096), "2024-02-29T12:34:56Z");
     }
 
     #[test]
-    fn roundtrip_epoch() {
+    fn roundtrip_epoch {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
     }
 
     #[test]
-    fn roundtrip_known_date() {
+    fn roundtrip_known_date {
         assert_eq!(parse_rfc3339("2026-04-20T08:37:19Z"), Some(1_776_674_239));
     }
 
     #[test]
-    fn roundtrip_leap_day() {
+    fn roundtrip_leap_day {
         assert_eq!(parse_rfc3339("2024-02-29T12:34:56Z"), Some(1_709_210_096));
     }
 
     #[test]
-    fn roundtrip_many() {
+    fn roundtrip_many {
         for s in [
             0_u64,
             86_400,
@@ -126,33 +146,33 @@ mod tests {
             2_000_000_000,
         ] {
             let formatted = format_rfc3339(s);
-            let parsed = parse_rfc3339(&formatted).unwrap();
+            let parsed = parse_rfc3339(&formatted).unwrap;
             assert_eq!(parsed as u64, s, "roundtrip failed for {s} → {formatted}");
         }
     }
 
     #[test]
-    fn bad_shape() {
-        assert!(parse_rfc3339("2026-04-20 08:37:19Z").is_none());
-        assert!(parse_rfc3339("2026-04-20T08:37:19+00:00").is_none());
-        assert!(parse_rfc3339("not a date").is_none());
+    fn bad_shape {
+        assert!(parse_rfc3339("2026-04-20 08:37:19Z").is_none);
+        assert!(parse_rfc3339("2026-04-20T08:37:19+00:00").is_none);
+        assert!(parse_rfc3339("not a date").is_none);
     }
 
     #[test]
-    fn out_of_range() {
-        assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_none());
-        assert!(parse_rfc3339("2026-04-32T00:00:00Z").is_none());
-        assert!(parse_rfc3339("2026-04-20T25:00:00Z").is_none());
+    fn out_of_range {
+        assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_none);
+        assert!(parse_rfc3339("2026-04-32T00:00:00Z").is_none);
+        assert!(parse_rfc3339("2026-04-20T25:00:00Z").is_none);
     }
 
     #[test]
-    fn impossible_calendar_days() {
-        assert!(parse_rfc3339("2026-02-31T00:00:00Z").is_none());
-        assert!(parse_rfc3339("2026-02-29T00:00:00Z").is_none()); // 2026 not a leap year
-        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some()); // 2024 is
-        assert!(parse_rfc3339("2100-02-29T00:00:00Z").is_none()); // century non-leap
-        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_some()); // 400-year leap
-        assert!(parse_rfc3339("2026-04-31T00:00:00Z").is_none()); // April has 30
-        assert!(parse_rfc3339("2026-04-00T00:00:00Z").is_none());
+    fn impossible_calendar_days {
+        assert!(parse_rfc3339("2026-02-31T00:00:00Z").is_none);
+        assert!(parse_rfc3339("2026-02-29T00:00:00Z").is_none); // 2026 not a leap year
+        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some); // 2024 is
+        assert!(parse_rfc3339("2100-02-29T00:00:00Z").is_none); // century non-leap
+        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_some); // 400-year leap
+        assert!(parse_rfc3339("2026-04-31T00:00:00Z").is_none); // April has 30
+        assert!(parse_rfc3339("2026-04-00T00:00:00Z").is_none);
     }
 }
